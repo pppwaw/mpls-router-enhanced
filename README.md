@@ -1,0 +1,265 @@
+# mpls-router-enhanced
+
+A DKMS replacement for `mpls_router.ko` on Linux 6.12 and 6.18. It adds
+dual-stack ICMP errors, MPLS-aware path MTU feedback, weighted multipath,
+traffic class policies and per-label counters. The distribution kernel,
+`mpls_iptunnel`, MPLS netlink routes and tunnel drivers stay in place.
+Only the router module is compiled locally.
+
+## Install and verify
+
+The target kernel needs `CONFIG_MPLS_ROUTING=m`, `CONFIG_IPV6=y`, matching
+headers and matching kernel source. A built-in MPLS router cannot be replaced
+by DKMS. Download the `.deb` and its `.sha256` file from
+[GitHub Releases](https://github.com/pppwaw/mpls-router-enhanced/releases).
+On Debian 13 with Linux 6.12, run these commands from the package directory.
+
+```sh
+sha256sum -c mpls-router-enhanced-dkms_0.2.0-1_all.deb.sha256
+k=$(uname -r)
+grep -E '^CONFIG_(MPLS_ROUTING|IPV6)=' "/boot/config-$k"
+sudo apt install "linux-headers-$k" linux-source-6.12 ./mpls-router-enhanced-dkms_0.2.0-1_all.deb
+dkms status -m mpls-router-enhanced
+modinfo -k "$k" -n mpls_router
+modinfo -k "$k" -F version mpls_router
+```
+
+For 6.18, use the corresponding 6.18 source. Check that DKMS reports
+`installed` for the target kernel, the module path contains `updates/dkms/`
+and the version is `0.2.0`. Secure Boot requires a trusted DKMS signing key.
+The package replaces `mpls-router-dkms` 0.1.0. If you registered that version
+manually, remove the old registration with
+`sudo dkms remove -m mpls-router -v 0.1.0 --all` before installing.
+
+**Schedule a reboot if the old router module is loaded.** Unloading it on a
+live router can remove label routes and interrupt forwarding. After boot,
+load the MPLS IP tunnel module if needed and verify the running version.
+
+```sh
+sudo modprobe mpls_iptunnel
+cat /sys/module/mpls_router/version
+```
+
+To roll back, remove any persistent enhanced sysctls and routes that require
+the extensions. Run `sudo apt remove mpls-router-enhanced-dkms`, confirm
+`modinfo -n mpls_router` points to the distribution module and reboot in a
+maintenance window.
+
+## Make transit hops visible
+
+Assume a working A → P → B label-switched path (LSP) and a return route on B.
+Configure each **incoming** interface in its own network namespace. The
+`net.mpls.conf.<interface>.icmp` setting controls TTL and MTU exceptions.
+
+| Value | Action | Where to use it |
+| --- | --- | --- |
+| `0` (default) | Drop expired and oversized packets silently. | Interfaces with unknown payloads or untrusted sources. |
+| `1` | Route errors back to the source using the ingress VRF. | A PE or P with a route to the original sender. |
+| `2` | Send errors towards the egress with the packet's selected nexthop and outgoing stack. The egress routes them back to the sender. | A transit P without customer IP routes. |
+
+On P, enable error tunneling on the interface facing A.
+
+```sh
+sudo sysctl -w net.mpls.conf.awge1.input=1 net.mpls.conf.awge1.icmp=2
+```
+
+On B, enable IP forwarding for the relevant families. Allow MPLS on
+`lo` when the egress pops multiple labels via loopback.
+
+```sh
+sudo sysctl -w net.mpls.conf.awge2.input=1 net.mpls.conf.awge2.icmp=1
+sudo sysctl -w net.mpls.conf.lo.input=1
+```
+
+Keep `net.mpls.platform_labels` above the largest local label. Shrinking a
+live table removes routes. For hop-by-hop tracing, use
+`net.mpls.ip_ttl_propagate=1` and omit a fixed TTL on the ingress
+encapsulation route. From A, run `traceroute -e -n 192.0.2.2` or
+`traceroute -6 -e -n 2001:db8::2` with the actual service address.
+Look for the router address and `<MPLS:L=…>` on each responding hop.
+
+Enable errors only for trusted IP-over-MPLS traffic. Replies disclose labels
+and part of the original packet. Spoofed source addresses can cause reflection.
+Both modes require a usable source address and never fall back to each other.
+Mode 2 sends directly through MPLS, bypassing the generating router's IP
+OUTPUT chain. IPv6 needs a routable source beyond the local link. The kernel
+ICMP budget applies per namespace. Time Exceeded also uses peer rate limits
+when the kernel exports `inet_getpeer` and `inet_peer_xrlim_allow`.
+
+## Forwarding and multipath
+
+The effective IP MTU is the smaller of the link MTU and any route MTU,
+less four bytes for **each outgoing label**, including retained labels.
+A 1396-byte tunnel carrying four labels leaves 1380 bytes for IP.
+Leave at least 1280 bytes plus label overhead for IPv6. The optional MTU
+metric accepts 68 through 65535 and limits the entire outgoing MPLS packet.
+
+The following examples use separate test labels. Let the control plane
+manage routes it owns.
+
+```sh
+sudo ip -f mpls route replace 100 as 200/300 via inet 10.0.2.2 dev v2 mtu 1320
+sudo ip -f mpls route replace 107 nexthop as 210 via inet 10.0.2.2 dev v2 weight 1 \
+    nexthop as 211 via inet 10.0.3.2 dev v3 weight 3
+sudo sysctl -w net.mpls.conf.v1.multipath_hash_policy=1
+```
+
+Weights use the existing netlink `rtnh_hops + 1` encoding (1–256). Some
+[iproute2 versions](https://github.com/iproute2/iproute2/blob/v6.15.0/ip/iproute.c)
+omit MPLS weights in text and JSON output. The tests read the binary route
+dump and verify packet distribution.
+
+All settings below live under `net.mpls.conf.<interface>`. Reapply them
+when recreating an interface.
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `multipath_hash_policy` | `0` | `0` keeps the Linux MPLS hash. `1` uses inner IP addresses, protocol and ports when available. `2` uses inner L3 addresses plus IPv6 protocol and flow label. |
+| `multipath_label_only` | `0` | `1` overrides the hash policy and disables payload inspection for ECMP and entropy generation. Use for mixed services. |
+| `auto_entropy` | `0` | `1` fills an operator-provisioned ELI/EL pair such as `as 206/7/12345` with a flow-derived label. Stack depth stays fixed. |
+| `accept_eli` | `0` | `1` accepts an exposed top-level ELI/EL pair after upstream PHP. Enable only at a suitable egress. |
+| `tc_map` | `0 1 2 3 4 5 6 7` | Maps incoming TC to each newly written label. Repeat one value eight times for fixed TC. |
+| `use_dscp` | `0` | `1` prefers the inner IP DSCP on swap or push, falling back to `tc_map`. |
+| `dscp_to_tc` | `DSCP >> 3` | 64 entries in 0–7. |
+| `tc_to_dscp` | Eight `-1` entries | At IP pop, `-1` preserves DSCP. Values 0–63 rewrite it while preserving ECN. |
+| `ecn` | `0` | `1` reserves the low TC bit for congestion marking across mappings. All routers in the domain must agree on the encoding. |
+| `label_stats` | `0` | `1` counts packets matching local labels on this input. |
+
+### How path selection follows Linux
+
+* The [stock MPLS path](https://github.com/torvalds/linux/blob/v6.12/net/mpls/af_mpls.c#L157-L268)
+  uses Jenkins hashing over up to four labels and visible IP fields.
+  Equal weights keep the original modulo selection under policy 0.
+* Policies 1 and 2 use the kernel flow dissector and
+  [`fib_multipath_hash_from_keys()`](https://github.com/torvalds/linux/blob/v6.12/include/net/ip_fib.h)
+  with the software IP FIB keys. With `CONFIG_IP_ROUTE_MULTIPATH=y`, IPv4
+  and IPv6 share the namespace's
+  [`net.ipv4.fib_multipath_hash_seed`](https://docs.kernel.org/networking/ip-sysctl.html).
+  Otherwise the kernel helper uses its general flow hash. The module
+  recomputes the inner hash because a cached hash can describe the tunnel.
+* Unequal weights or an IP hash policy select a range using the kernel's
+  `reciprocal_scale()` and the IP FIB's 31-bit rounding. MPLS keeps its
+  own active nexthop list and label operations. Neighbor reachability,
+  hardware hashes and different member ordering can change the result.
+  Changing membership may move flows. Linux
+  [resilient nexthop groups](https://docs.kernel.org/networking/nexthop-group-resilient.html)
+  and `RTA_NH_ID` are outside this module.
+* The optional policies inspect at most 30 labels. Reserved label values
+  do not contribute to the hash. An entropy label ends the search.
+  Without a usable IP flow the label hash is retained. Automatic ELs use
+  policy 1 unless label-only hashing is selected.
+
+### Counters
+
+```sh
+sudo sysctl -w net.mpls.conf.v1.label_stats=1
+sudo cat /proc/net/mpls_labels
+```
+
+The namespace-local table shows active labels with `packets`, `bytes`,
+`ttl_expired`, `mtu_exceeded`, `no_nexthop` and `drops`. Enabled inputs
+share the counters for each route. Bytes include received labels and exclude
+link headers. A GSO aggregate counts as one received packet. An oversized
+packet forwarded as fragments increments `mtu_exceeded` without a drop.
+Neighbor failures after handoff are outside this count. Unknown labels use
+the kernel's `rx_noroute` counter. Turning counting off freezes existing
+values. Replacing or deleting a route, including replacement after device
+removal, resets them.
+
+## RFC coverage
+
+The table describes data-plane behavior and its limits. It makes no claim
+of full protocol conformance.
+
+| Standard | Supported behavior and scope |
+| --- | --- |
+| [RFC 3032 §§2.3.2, 2.4.2](https://www.rfc-editor.org/rfc/rfc3032.html#section-2.3.2), [RFC 792](https://www.rfc-editor.org/rfc/rfc792.html), [RFC 4443 §3](https://www.rfc-editor.org/rfc/rfc4443.html#section-3) | Stop forwarding at top TTL 0 or 1. Modes 1 and 2 generate IPv4 Time Exceeded (11/0) or IPv6 Time Exceeded (3/0) on eligible traffic. Mode 2 uses the selected LSP with a fresh TTL of 64. |
+| [RFC 3032 §§3.4–3.5](https://www.rfc-editor.org/rfc/rfc3032.html#section-3.4), [RFC 1191](https://www.rfc-editor.org/rfc/rfc1191.html), [RFC 8200 §5](https://www.rfc-editor.org/rfc/rfc8200.html#section-5), [RFC 8201](https://www.rfc-editor.org/rfc/rfc8201.html) | In modes 1 and 2, send IPv4 Fragmentation Needed (3/4) for DF, fragment eligible DF-clear IPv4 packets, or send IPv6 Packet Too Big (2/0). Transit routers never fragment IPv6. |
+| [RFC 4884 §4](https://www.rfc-editor.org/rfc/rfc4884.html#section-4), [RFC 4950 §5](https://www.rfc-editor.org/rfc/rfc4950.html#section-5) | Include the full incoming stack, original TC, S and TTL in Time Exceeded and IPv4 Fragmentation Needed when space permits. ICMPv6 Packet Too Big reserves the entire 32-bit field for MTU. |
+| [RFC 3443 §3](https://www.rfc-editor.org/rfc/rfc3443.html#section-3), [RFC 4182](https://www.rfc-editor.org/rfc/rfc4182.html) | Uniform TTL propagation to exposed IP or MPLS headers, Short Pipe PHP preserving the inner TTL, stacked Explicit NULL and local loopback pops without double decrement. Partial TTL model support. |
+| [RFC 5462](https://www.rfc-editor.org/rfc/rfc5462.html), [RFC 3270](https://www.rfc-editor.org/rfc/rfc3270.html) | Preserve TC by default on swap and push. Optional TC and DSCP maps cover classification and remarking. Queuing and scheduling remain with Linux traffic control. |
+| [RFC 5129 §§4.2, 4.5–4.6](https://www.rfc-editor.org/rfc/rfc5129.html#section-4.2) | Optional low-bit congestion marking profile. Propagate marks on label operations, set CE on ECN-capable IP and drop marked Not-ECT traffic. Requires compatible classification and marking elsewhere in the domain. |
+| [RFC 6790 §4](https://www.rfc-editor.org/rfc/rfc6790.html#section-4), [RFC 9017 §4](https://www.rfc-editor.org/rfc/rfc9017.html#section-4) | Honor entropy during selection, remove a pair exposed by a pop, set newly written EL TTL to zero and optionally fill configured slots. Reject missing or reserved values after ELI or XL in configured stacks. No ELC negotiation or general extended label processing. |
+| [RFC 9790 §2.1.1.1](https://www.rfc-editor.org/rfc/rfc9790.html#section-2.1.1.1), [RFC 2992](https://www.rfc-editor.org/rfc/rfc2992.html) | Label-only hashing avoids payload guessing for ECMP when enabled. Weighted selection follows the hash-threshold approach described in RFC 2992. |
+
+Exception handling supports ordinary IPv4 and IPv6 behind up to 30 labels.
+Unknown routes, unrecognized payloads, non-initial fragments and recursive
+ICMP errors get no reply. For GSO exceptions the kernel MPLS segmenter must
+be available. One segment supplies the ICMP quote. DF-clear IPv4 segments
+are fragmented individually.
+
+The changes apply to MPLS forwarding. Initial IP encapsulation, including
+its MTU and TC behavior, stays with `mpls_iptunnel`. The Linux per-namespace
+label table remains in use. Ordinary IP traceroute needs no new daemon.
+[RFC 8029 LSP Ping](https://www.rfc-editor.org/rfc/rfc8029.html), FEC
+validation, BFD and pseudowire control require separate implementations.
+
+## Build and test
+
+The [Packages workflow](.github/workflows/packages.yml) builds the Debian
+package, compiles the packaged module with DKMS against Debian 13 amd64
+headers and matching source, and verifies the module version. Branch pushes,
+pull requests and manual runs only upload Actions artifacts. The namespace
+tests below require a host running the replacement module.
+
+Only pushing a **new** version tag publishes the tested `.deb` and its
+`.sha256` file to GitHub Releases. The tag must match the upstream or full
+Debian version in `debian/changelog`. For example, `0.2.0-1` accepts
+`v0.2.0` or `v0.2.0-1`. Use a new Debian revision for packaging changes.
+Existing releases are left intact.
+
+From this source directory, build the Debian package with the following
+commands.
+
+```sh
+sudo apt install build-essential debhelper dh-dkms
+dpkg-buildpackage -b -us -uc
+```
+
+[DKMS](https://manpages.debian.org/trixie/dkms/dkms.8.en.html) reads
+`net/mpls/af_mpls.c` and `internal.h` from the target kernel's source or
+build tree, or a matching `/usr/src/linux-source-6.12.tar.xz` or
+`/usr/src/linux-source-6.18.tar.xz`. The build runs offline. It checks the
+kernel release, applies `src/router.patch` with zero fuzz, and compares
+exported symbols, export types and CRCs with the kernel's `Module.symvers`.
+Use the same distribution revision. These checks cannot detect all vendor
+changes.
+
+Verify `dkms status` for each kernel after updates. Unsupported kernels,
+configurations and missing or mismatched sources can leave a kernel without
+the replacement. After correcting the source or headers, retry with
+`sudo dkms install -m mpls-router-enhanced -v 0.2.0 -k "$k"`.
+For manual registration with a complete source tree, use
+`sudo dkms install ./src -k "$(uname -r)"` and later
+`sudo dkms remove -m mpls-router-enhanced -v 0.2.0 --all`.
+Use one installation method per machine.
+
+On a test host running the replacement, enable support for network
+namespaces, veth, VRF and MPLS GSO. The tests require Python 3.12 or later.
+
+```sh
+sudo apt install iproute2 procps iputils-ping traceroute python3
+sudo sh tests/netns.sh
+```
+
+The package includes the same tests under
+`/usr/share/doc/mpls-router-enhanced-dkms/examples/`. They create and
+remove three namespaces. Checks cover dual-stack traceroute, packet
+checksums, label stacks, VRF isolation, fragmentation, learned PMTU, QoS,
+entropy, counters and link changes. With IP multipath enabled they compare
+336 MPLS path choices against `ip route get` across two seeds, both IP
+families, TCP and UDP, and equal and unequal weights.
+
+Version 0.2.0 was tested in x86-64 QEMU on Debian
+`6.12.107+deb13-amd64`, `6.12.121+deb13-amd64` and upstream `6.18.67`
+with KASAN, UBSAN and lock debugging. The two Debian kernels also passed
+a separate AWGE tunnel test. Other kernels and vendor builds need their
+own verification.
+
+## Related work
+
+[Linux's original MPLS forwarding change](https://github.com/torvalds/linux/commit/0189197f441602acdca3f97750d392a895b778fd)
+identified the TTL and MTU gaps. [Ze's MTU patch](https://github.com/ze-software/ze/blob/b914b8375a792c4daadff957c0f25976ffc95d95/deploy/kernel/runtime/patches/0002-mpls-ip-mtu.patch)
+changes the kernel IP stack. [CoreRouter](https://github.com/valdijanio/CoreRouter/commit/6bfc20ff862e035c1415e5e55fc8acdfde30198e)
+handles errors in userspace. [DANOS](https://github.com/danos/vyatta-dataplane/blob/84b1553657aeca5e920b41431ab8796f1bd23dc4/src/mpls/mpls_forward.c#L413-L637)
+provides comparable diagnostics in its own forwarding plane.

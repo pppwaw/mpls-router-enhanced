@@ -1,0 +1,16 @@
+mpls-router-enhanced (0.2.0-1) unstable; urgency=medium
+
+  * Rename the DKMS registration and replace the old mpls-router-dkms package.
+  * Use kernel flow hashing for optional L3 and L4 multipath policies.
+    Support weighted nexthops, route MTU limits and per-label counters.
+  * Add traffic class mapping, ECN propagation and provisioned entropy labels.
+  * Use the kernel MPLS GSO segmenter for TTL and MTU exceptions.
+
+ -- pppwaw <pppwaw@users.noreply.github.com>  Mon, 14 Dec 2026 14:12:00 +0800
+
+mpls-router (0.1.0-1) unstable; urgency=medium
+
+  * Build a replacement mpls_router with dual-stack ICMP, label stack
+    extensions, path MTU handling and corrected label forwarding.
+
+ -- pppwaw <pppwaw@users.noreply.github.com>  Mon, 14 Dec 2026 12:00:00 +0800

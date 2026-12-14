@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+
+release=$1
+headers=$2
+source=${3:-/lib/modules/$release/source}
+
+case "$release" in
+	6.12.*) series=6.12 ;;
+	6.18.*) series=6.18 ;;
+	*) echo "Unsupported MPLS kernel $release" >&2; exit 77 ;;
+esac
+
+if ! grep -qx 'CONFIG_MPLS_ROUTING=m' "$headers/.config" ||
+   ! grep -qx 'CONFIG_IPV6=y' "$headers/.config"; then
+	echo "Need CONFIG_MPLS_ROUTING=m and CONFIG_IPV6=y for $release" >&2
+	exit 77
+fi
+
+if [ ! -f "$source/net/mpls/af_mpls.c" ] && [ -f "$headers/net/mpls/af_mpls.c" ]; then
+	source=$headers
+fi
+if [ ! -f "$source/net/mpls/af_mpls.c" ]; then
+	source=linux-source-$series
+	if [ ! -r "/usr/src/$source.tar.xz" ]; then
+		echo "Need matching Linux source for $release in /lib/modules/$release/source or /usr/src/$source.tar.xz" >&2
+		exit 77
+	fi
+	tar -xf "/usr/src/$source.tar.xz" "$source/Makefile" \
+		"$source/net/mpls/af_mpls.c" "$source/net/mpls/internal.h"
+fi
+version=$(awk '/^VERSION =/ {v=$3} /^PATCHLEVEL =/ {p=$3} /^SUBLEVEL =/ {print v "." p "." $3; exit}' "$source/Makefile")
+case "$release" in
+	"$version"|"$version"+*|"$version"-*) ;;
+	*) echo "MPLS source $version does not match $release" >&2; exit 77 ;;
+esac
+cp "$source/net/mpls/af_mpls.c" "$source/net/mpls/internal.h" .
+patch --batch --forward --fuzz=0 -p1 < router.patch

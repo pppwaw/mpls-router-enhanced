@@ -1,0 +1,16 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: mpls-router-enhanced
+Source: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/net/mpls
+
+Files: *
+Copyright: 2026 mpls-router-enhanced contributors
+License: GPL-2
+
+Files: src/router.patch
+Copyright: Linux kernel contributors
+           2026 mpls-router-enhanced contributors
+License: GPL-2
+
+License: GPL-2
+ On Debian systems the complete text of the GNU General Public License
+ version 2 is in /usr/share/common-licenses/GPL-2.

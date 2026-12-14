@@ -1,0 +1,6 @@
+/debian/.debhelper/
+/debian/*.debhelper
+/debian/*.substvars
+/debian/debhelper-build-stamp
+/debian/files
+/debian/mpls-router-enhanced-dkms/

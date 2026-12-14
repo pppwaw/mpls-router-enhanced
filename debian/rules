@@ -1,0 +1,15 @@
+#!/usr/bin/make -f
+
+include /usr/share/dpkg/default.mk
+dest := debian/$(DEB_SOURCE)-dkms/usr/src/$(DEB_SOURCE)-$(DEB_VERSION_UPSTREAM)
+
+%:
+	dh $@ --with dkms
+
+override_dh_auto_install:
+	install -d $(dest)
+	install -m644 src/Kbuild src/Makefile src/forward.h src/mpls_*.c src/router.patch $(dest)/
+	install -m755 src/prepare $(dest)/
+
+override_dh_dkms:
+	dh_dkms -V $(DEB_VERSION_UPSTREAM) -- src/dkms.conf

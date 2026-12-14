@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m := mpls_router.o
+mpls_router-y := af_mpls.o mpls_error.o mpls_policy.o mpls_stats.o
+
+# Stable backports differ in who holds the nexthop's device reference.
+ifneq ($(shell grep -w nh_dev_tracker $(src)/internal.h),)
+CFLAGS_af_mpls.o += -DMPLS_HAVE_NH_TRACKER=1
+endif
+
+# Some kernels keep the peer cache private when IPv6 is built in.
+ifeq ($(shell grep -cwE 'inet_getpeer|inet_peer_xrlim_allow' $(objtree)/Module.symvers),2)
+CFLAGS_mpls_error.o += -DMPLS_HAVE_INETPEER=1
+endif
