@@ -70,7 +70,7 @@ u8 mpls_output_tc(const struct sk_buff *skb, const struct mpls_dev_ext *ext,
 		  struct mpls_entry_decoded top);
 
 /* A nonzero return leaves the skb with the caller. */
-int mpls_xmit(struct sk_buff *skb, const struct mpls_path *path);
+enum skb_drop_reason mpls_xmit(struct sk_buff *skb, const struct mpls_path *path);
 bool mpls_exception(struct sk_buff *skb, struct mpls_path *path,
 		    int mode, unsigned int mtu);
 

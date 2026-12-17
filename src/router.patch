@@ -47,7 +47,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 @@ -211,1 +216,1 @@
 -				v6hdr = (const struct ipv6hdr *)(hdr + 1);
 +				v6hdr = (const struct ipv6hdr *)(skb->data + mpls_hdr_len);
-@@ -227,115 +232,194 @@
+@@ -227,115 +232,210 @@
  }
  
 -/* number of alive nexthops (rt->rt_nhn_alive) and the flags for
@@ -117,23 +117,63 @@ diff --git a/af_mpls.c b/af_mpls.c
 -	return mpls_get_nexthop(rt, nh_index);
 +	/* A concurrent link change can invalidate the selected range. */
 +	return NULL;
-+}
-+
-+static bool mpls_propagate_ttl(struct net *net, const struct mpls_route *rt)
-+{
-+	return rt->rt_ttl_propagate == MPLS_TTL_PROP_ENABLED ||
-+	       (rt->rt_ttl_propagate == MPLS_TTL_PROP_DEFAULT &&
-+		READ_ONCE(net->mpls.ip_ttl_propagate));
  }
  
- static bool mpls_egress(struct net *net, struct mpls_route *rt,
+-static bool mpls_egress(struct net *net, struct mpls_route *rt,
 -			struct sk_buff *skb, struct mpls_entry_decoded dec)
-+			struct sk_buff *skb, struct mpls_entry_decoded dec, int dscp)
++static bool mpls_propagate_ttl(struct net *net, const struct mpls_route *rt)
  {
 -	enum mpls_payload_type payload_type;
 -	bool success = false;
++	return rt->rt_ttl_propagate == MPLS_TTL_PROP_ENABLED ||
++	       (rt->rt_ttl_propagate == MPLS_TTL_PROP_DEFAULT &&
++		READ_ONCE(net->mpls.ip_ttl_propagate));
++}
++
++static enum skb_drop_reason mpls_egress(struct net *net, struct mpls_route *rt,
++					struct sk_buff *skb,
++					struct mpls_entry_decoded dec, int dscp)
++{
 +	bool propagate = mpls_propagate_ttl(net, rt);
++	enum skb_drop_reason reason;
 +	struct iphdr *iph;
++
++	reason = pskb_may_pull_reason(skb, sizeof(*iph));
++	if (reason)
++		return reason;
++	iph = ip_hdr(skb);
++	if (rt->rt_payload_type && rt->rt_payload_type != iph->version)
++		return SKB_DROP_REASON_INVALID_PROTO;
++
++	switch (iph->version) {
++	case MPT_IPV4:
++		if (iph->ihl < 5)
++			return SKB_DROP_REASON_IP_INHDR;
++		if (iph->ihl * 4 > skb->len)
++			return SKB_DROP_REASON_PKT_TOO_SMALL;
++		skb->protocol = htons(ETH_P_IP);
++		if (dscp >= 0)
++			ipv4_change_dsfield(iph, INET_ECN_MASK, dscp << 2);
++		if (propagate) {
++			csum_replace2(&iph->check, htons(iph->ttl << 8),
++				      htons(dec.ttl << 8));
++			iph->ttl = dec.ttl;
++		}
++		return SKB_NOT_DROPPED_YET;
++	case MPT_IPV6:
++		reason = pskb_may_pull_reason(skb, sizeof(struct ipv6hdr));
++		if (reason)
++			return reason;
++		skb->protocol = htons(ETH_P_IPV6);
++		if (dscp >= 0)
++			ipv6_change_dsfield(ipv6_hdr(skb), INET_ECN_MASK, dscp << 2);
++		if (propagate)
++			ipv6_hdr(skb)->hop_limit = dec.ttl;
++		return SKB_NOT_DROPPED_YET;
++	default:
++		return SKB_DROP_REASON_INVALID_PROTO;
++	}
++}
  
 -	/* The IPv4 code below accesses through the IPv4 header
 -	 * checksum, which is 12 bytes into the packet.
@@ -146,11 +186,34 @@ diff --git a/af_mpls.c b/af_mpls.c
 -	 * long.
 -	 */
 -	if (!pskb_may_pull(skb, 12))
-+	if (!pskb_may_pull(skb, sizeof(*iph)))
-+		return false;
-+	iph = ip_hdr(skb);
-+	if (rt->rt_payload_type && rt->rt_payload_type != iph->version)
- 		return false;
+-		return false;
++/* RFC 6790 4.4: select the nexthop before removing an exposed ELI/EL. */
++static enum skb_drop_reason mpls_pop_entropy(struct sk_buff *skb,
++					     struct mpls_path *path)
++{
++	struct mpls_entry_decoded eli, el;
++	enum skb_drop_reason reason;
++
++	reason = pskb_may_pull_reason(skb, MPLS_HLEN);
++	if (reason)
++		return reason;
++	eli = mpls_entry_decode(mpls_hdr(skb));
++	if (eli.label != MPLS_LABEL_ENTROPY)
++		return SKB_NOT_DROPPED_YET;
++	if (eli.bos)
++		return SKB_DROP_REASON_INVALID_PROTO;
++	reason = pskb_may_pull_reason(skb, 2 * MPLS_HLEN);
++	if (reason)
++		return reason;
++	el = mpls_entry_decode(mpls_hdr(skb) + 1);
++	if (el.label < MPLS_LABEL_FIRST_UNRESERVED)
++		return SKB_DROP_REASON_INVALID_PROTO;
++	path->dec.bos = el.bos;
++	path->pop_bytes += 2 * MPLS_HLEN;
++	skb_pull(skb, 2 * MPLS_HLEN);
++	skb_reset_network_header(skb);
++	return SKB_NOT_DROPPED_YET;
++}
  
 -	payload_type = rt->rt_payload_type;
 -	if (payload_type == MPT_UNSPEC)
@@ -160,32 +223,20 @@ diff --git a/af_mpls.c b/af_mpls.c
 -	case MPT_IPV4: {
 -		struct iphdr *hdr4 = ip_hdr(skb);
 -		u8 new_ttl;
-+	switch (iph->version) {
-+	case MPT_IPV4:
-+		if (iph->ihl < 5 || iph->ihl * 4 > skb->len)
-+			return false;
- 		skb->protocol = htons(ETH_P_IP);
-+		if (dscp >= 0)
-+			ipv4_change_dsfield(iph, INET_ECN_MASK, dscp << 2);
-+		if (propagate) {
-+			csum_replace2(&iph->check, htons(iph->ttl << 8),
-+				      htons(dec.ttl << 8));
-+			iph->ttl = dec.ttl;
-+		}
-+		return true;
-+	case MPT_IPV6:
-+		if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
-+			return false;
-+		skb->protocol = htons(ETH_P_IPV6);
-+		if (dscp >= 0)
-+			ipv6_change_dsfield(ipv6_hdr(skb), INET_ECN_MASK, dscp << 2);
-+		if (propagate)
-+			ipv6_hdr(skb)->hop_limit = dec.ttl;
-+		return true;
-+	default:
-+		return false;
-+	}
-+}
+-		skb->protocol = htons(ETH_P_IP);
++/* The selected nexthop is shared by the packet, its fragments and LSP errors. */
++enum skb_drop_reason mpls_xmit(struct sk_buff *skb, const struct mpls_path *path)
++{
++	struct mpls_entry_decoded dec = path->dec;
++	struct net_device *out_dev = path->dev;
++	bool cm = path->ecn && (dec.tc & 1);
++	const struct mpls_nh *nh = path->nh;
++	struct mpls_route *rt = path->rt;
++	struct net *net = dev_net(out_dev);
++	unsigned int new_header_size = mpls_nh_header_size(nh);
++	struct mpls_shim_hdr *hdr;
++	unsigned int hh_len;
++	int err;
  
 -		/* If propagating TTL, take the decremented TTL from
 -		 * the incoming MPLS header, otherwise decrement the
@@ -197,10 +248,9 @@ diff --git a/af_mpls.c b/af_mpls.c
 -			new_ttl = dec.ttl;
 -		else
 -			new_ttl = hdr4->ttl ? hdr4->ttl - 1 : 0;
-+/* RFC 6790 4.4: select the nexthop before removing an exposed ELI/EL. */
-+static bool mpls_pop_entropy(struct sk_buff *skb, struct mpls_path *path)
-+{
-+	struct mpls_entry_decoded eli, el;
++	hh_len = LL_RESERVED_SPACE(out_dev);
++	if (!out_dev->header_ops)
++		hh_len = 0;
  
 -		csum_replace2(&hdr4->check,
 -			      htons(hdr4->ttl << 8),
@@ -212,22 +262,9 @@ diff --git a/af_mpls.c b/af_mpls.c
 -	case MPT_IPV6: {
 -		struct ipv6hdr *hdr6 = ipv6_hdr(skb);
 -		skb->protocol = htons(ETH_P_IPV6);
-+	if (!pskb_may_pull(skb, MPLS_HLEN))
-+		return false;
-+	eli = mpls_entry_decode(mpls_hdr(skb));
-+	if (eli.label != MPLS_LABEL_ENTROPY)
-+		return true;
-+	if (eli.bos || !pskb_may_pull(skb, 2 * MPLS_HLEN))
-+		return false;
-+	el = mpls_entry_decode(mpls_hdr(skb) + 1);
-+	if (el.label < MPLS_LABEL_FIRST_UNRESERVED)
-+		return false;
-+	path->dec.bos = el.bos;
-+	path->pop_bytes += 2 * MPLS_HLEN;
-+	skb_pull(skb, 2 * MPLS_HLEN);
-+	skb_reset_network_header(skb);
-+	return true;
-+}
++	/* Ensure there is enough space for the headers in the skb */
++	if (skb_cow(skb, hh_len + new_header_size))
++		return SKB_DROP_REASON_NOMEM;
  
 -		/* If propagating TTL, take the decremented TTL from
 -		 * the incoming MPLS header, otherwise decrement the
@@ -245,41 +282,23 @@ diff --git a/af_mpls.c b/af_mpls.c
 -	case MPT_UNSPEC:
 -		/* Should have decided which protocol it is by now */
 -		break;
-+/* The selected nexthop is shared by the packet, its fragments and LSP errors. */
-+int mpls_xmit(struct sk_buff *skb, const struct mpls_path *path)
-+{
-+	struct mpls_entry_decoded dec = path->dec;
-+	struct net_device *out_dev = path->dev;
-+	bool cm = path->ecn && (dec.tc & 1);
-+	const struct mpls_nh *nh = path->nh;
-+	struct mpls_route *rt = path->rt;
-+	struct net *net = dev_net(out_dev);
-+	unsigned int new_header_size = mpls_nh_header_size(nh);
-+	struct mpls_shim_hdr *hdr;
-+	unsigned int hh_len;
-+	int err;
-+
-+	hh_len = LL_RESERVED_SPACE(out_dev);
-+	if (!out_dev->header_ops)
-+		hh_len = 0;
-+
-+	/* Ensure there is enough space for the headers in the skb */
-+	if (skb_cow(skb, hh_len + new_header_size))
-+		return -ENOMEM;
-+
 +	skb->dev = out_dev;
 +	skb->protocol = htons(ETH_P_MPLS_UC);
 +
 +	if (!new_header_size) {
++		enum skb_drop_reason reason;
++
 +		if (dec.bos) {
-+			if (!mpls_egress(net, rt, skb, dec, path->dscp))
-+				return -EINVAL;
++			reason = mpls_egress(net, rt, skb, dec, path->dscp);
++			if (reason)
++				return reason;
 +			/* RFC 5129: never deliver a congestion mark to Not-ECT. */
 +			if (cm && !INET_ECN_set_ce(skb))
-+				return -ECANCELED;
++				return SKB_DROP_REASON_IP_TUNNEL_ECN;
 +		} else {
-+			if (!pskb_may_pull(skb, MPLS_HLEN))
-+				return -EINVAL;
++			reason = pskb_may_pull_reason(skb, MPLS_HLEN);
++			if (reason)
++				return reason;
 +			hdr = mpls_hdr(skb);
 +			if (cm)
 +				hdr->label_stack_entry |= htonl(1 << MPLS_LS_TC_SHIFT);
@@ -324,10 +343,10 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	if (err)
 +		net_dbg_ratelimited("%s: packet transmission failed: %d\n",
 +				    __func__, err);
-+	return 0;
++	return SKB_NOT_DROPPED_YET;
  }
  
-@@ -343,4 +427,7 @@
+@@ -343,4 +443,7 @@
  			struct packet_type *pt, struct net_device *orig_dev)
  {
 +	enum skb_drop_reason reason = SKB_DROP_REASON_UNHANDLED_PROTO;
@@ -335,7 +354,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	struct mpls_route_ext *info;
  	struct net *net = dev_net(dev);
  	struct mpls_shim_hdr *hdr;
-@@ -350,6 +437,7 @@
+@@ -350,9 +453,9 @@
  	struct net_device *out_dev;
  	struct mpls_dev *out_mdev;
 +	struct mpls_dev_ext *ext;
@@ -344,7 +363,10 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	struct mpls_path path;
  	unsigned int new_header_size;
  	unsigned int mtu;
-@@ -370,12 +458,19 @@
+-	int err;
+ 
+ 	/* Careful this entire function runs inside of an rcu critical section */
+@@ -370,11 +473,17 @@
  	}
  
 -	if (skb->pkt_type != PACKET_HOST)
@@ -361,13 +383,11 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	}
  
 -	if (!pskb_may_pull(skb, sizeof(*hdr)))
-+	if (!pskb_may_pull(skb, sizeof(*hdr))) {
-+		reason = SKB_DROP_REASON_HDR_TRUNC;
++	reason = pskb_may_pull_reason(skb, sizeof(*hdr));
++	if (reason)
  		goto err;
-+	}
  
- 	skb_dst_drop(skb);
-@@ -385,16 +480,50 @@
+@@ -385,84 +494,102 @@
  	dec = mpls_entry_decode(hdr);
  
 +	ext = container_of(mdev, struct mpls_dev_ext, base);
@@ -422,24 +442,33 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	skb_pull(skb, path.pop_bytes);
  	skb_reset_network_header(skb);
  
-@@ -406,63 +535,49 @@
+ 	skb_orphan(skb);
+ 
+-	if (skb_warn_if_lro(skb))
++	if (skb_warn_if_lro(skb)) {
++		reason = SKB_DROP_REASON_INVALID_PROTO;
+ 		goto err;
++	}
+ 
  	skb_forward_csum(skb);
  
 -	/* Verify ttl is valid */
 -	if (dec.ttl <= 1)
-+	reason = SKB_DROP_REASON_INVALID_PROTO;
-+	if (!nh->nh_labels && !dec.bos && !mpls_pop_entropy(skb, &path))
- 		goto err;
--
--	/* Find the output device */
--	out_dev = nh->nh_dev;
--	if (!mpls_output_possible(out_dev))
++	if (!nh->nh_labels && !dec.bos) {
++		reason = mpls_pop_entropy(skb, &path);
++		if (reason)
++			goto err;
++	}
 +	if (unlikely(dec.ttl <= 1)) {
 +		if (stats)
 +			atomic64_inc(&stats->ttl_expired);
 +		reason = SKB_DROP_REASON_IP_INHDR;
 +		mpls_exception(skb, &path, READ_ONCE(ext->icmp), 0);
-+		goto err;
+ 		goto err;
+-
+-	/* Find the output device */
+-	out_dev = nh->nh_dev;
+-	if (!mpls_output_possible(out_dev))
 +	}
 +	if (!mpls_output_possible(out_dev)) {
 +		if (stats)
@@ -452,37 +481,15 @@ diff --git a/af_mpls.c b/af_mpls.c
  	new_header_size = mpls_nh_header_size(nh);
 -	mtu = mpls_dev_mtu(out_dev);
 -	if (mpls_pkt_too_big(skb, mtu - new_header_size))
-+	/* Local pops are part of the same hop. */
-+	if (new_header_size || out_dev != net->loopback_dev)
-+		path.dec.ttl--;
-+	mtu = path.mtu > new_header_size ? path.mtu - new_header_size : 0;
-+	if (unlikely(!mtu || mpls_pkt_too_big(skb, mtu))) {
-+		if (stats)
-+			atomic64_inc(&stats->mtu_exceeded);
-+		reason = SKB_DROP_REASON_PKT_TOO_BIG;
-+		if (mtu && mpls_exception(skb, &path, READ_ONCE(ext->icmp), mtu)) {
-+			consume_skb(skb);
-+			return NET_RX_SUCCESS;
-+		}
- 		goto tx_err;
-+	}
- 
+-		goto tx_err;
+-
 -	hh_len = LL_RESERVED_SPACE(out_dev);
 -	if (!out_dev->header_ops)
 -		hh_len = 0;
 -
 -	/* Ensure there is enough space for the headers in the skb */
 -	if (skb_cow(skb, hh_len + new_header_size))
-+	err = mpls_xmit(skb, &path);
-+	if (err == -ECANCELED) {
-+		reason = SKB_DROP_REASON_IP_TUNNEL_ECN;
-+		goto err;
-+	}
-+	if (err == -EINVAL)
-+		goto err;
-+	if (err) {
-+		reason = SKB_DROP_REASON_NOMEM;
- 		goto tx_err;
+-		goto tx_err;
 -
 -	skb->dev = out_dev;
 -	skb->protocol = htons(ETH_P_MPLS_UC);
@@ -504,9 +511,21 @@ diff --git a/af_mpls.c b/af_mpls.c
 -			hdr[i] = mpls_entry_encode(nh->nh_label[i],
 -						   dec.ttl, 0, bos);
 -			bos = false;
--		}
++	/* Local pops are part of the same hop. */
++	if (new_header_size || out_dev != net->loopback_dev)
++		path.dec.ttl--;
++	mtu = path.mtu > new_header_size ? path.mtu - new_header_size : 0;
++	if (unlikely(!mtu || mpls_pkt_too_big(skb, mtu))) {
++		if (stats)
++			atomic64_inc(&stats->mtu_exceeded);
++		reason = SKB_DROP_REASON_PKT_TOO_BIG;
++		if (mtu && mpls_exception(skb, &path, READ_ONCE(ext->icmp), mtu)) {
++			consume_skb(skb);
++			return NET_RX_SUCCESS;
+ 		}
++		goto tx_err;
  	}
--
+ 
 -	mpls_stats_inc_outucastpkts(out_dev, skb);
 -
 -	/* If via wasn't specified then send out using device address */
@@ -520,10 +539,15 @@ diff --git a/af_mpls.c b/af_mpls.c
 -		net_dbg_ratelimited("%s: packet transmission failed: %d\n",
 -				    __func__, err);
 -	return 0;
++	reason = mpls_xmit(skb, &path);
++	if (reason == SKB_DROP_REASON_NOMEM)
++		goto tx_err;
++	if (reason)
++		goto err;
 +	return NET_RX_SUCCESS;
  
  tx_err:
-@@ -474,5 +589,7 @@
+@@ -474,5 +601,7 @@
  	MPLS_INC_STATS(mdev, rx_errors);
  drop:
 -	kfree_skb(skb);
@@ -532,19 +556,19 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	kfree_skb_reason(skb, reason);
  	return NET_RX_DROP;
  }
-@@ -486,4 +603,5 @@
+@@ -486,4 +615,5 @@
  	[RTA_DST]		= { .type = NLA_U32 },
  	[RTA_OIF]		= { .type = NLA_U32 },
 +	[RTA_METRICS]		= { .type = NLA_NESTED },
  	[RTA_TTL_PROPAGATE]	= { .type = NLA_U8 },
  };
-@@ -491,4 +609,5 @@
+@@ -491,4 +621,5 @@
  struct mpls_route_config {
  	u32			rc_protocol;
 +	u32			rc_mtu;
  	u32			rc_ifindex;
  	u8			rc_via_table;
-@@ -515,9 +634,9 @@
+@@ -515,9 +646,9 @@
  	size_t size;
  
 -	size = sizeof(*rt) + num_nh * nh_size;
@@ -556,7 +580,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	rt = kzalloc(size + sizeof(struct mpls_route_ext), GFP_KERNEL);
  	if (!rt)
  		return ERR_PTR(-ENOMEM);
-@@ -537,4 +656,25 @@
+@@ -537,4 +668,25 @@
  }
  
 +/* Only published routes have a stable nexthop count and can own counters.
@@ -582,7 +606,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +
  static void mpls_notify_route(struct net *net, unsigned index,
  			      struct mpls_route *old, struct mpls_route *new,
-@@ -566,6 +706,5 @@
+@@ -566,6 +718,5 @@
  	mpls_notify_route(net, index, rt, new, info);
  
 -	/* If we removed a route free it now */
@@ -590,7 +614,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	mpls_retire_route(rt);
  }
  
-@@ -903,9 +1042,8 @@
+@@ -903,9 +1054,8 @@
  			goto errout;
  
 -		/* neither weighted multipath nor any flags
@@ -603,13 +627,13 @@ diff --git a/af_mpls.c b/af_mpls.c
 +		nh->nh_reserved1 = rtnh->rtnh_hops;
  
  		attrlen = rtnh_attrlen(rtnh);
-@@ -967,4 +1105,5 @@
+@@ -967,4 +1117,5 @@
  	struct net *net = cfg->rc_nlinfo.nl_net;
  	struct mpls_route *rt, *old;
 +	struct mpls_route_ext *info;
  	int err = -EINVAL;
  	u8 max_via_alen;
-@@ -1038,4 +1177,19 @@
+@@ -1038,4 +1189,19 @@
  		goto freert;
  
 +	info = mpls_route_ext(rt);
@@ -629,7 +653,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +
  	mpls_route_update(net, index, rt, &cfg->rc_nlinfo);
  
-@@ -1369,4 +1523,17 @@
+@@ -1369,4 +1535,17 @@
  }
  
 +static int tc_max = 7;
@@ -647,7 +671,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +
  static const struct ctl_table mpls_dev_table[] = {
  	{
-@@ -1377,4 +1544,15 @@
+@@ -1377,4 +1556,15 @@
  		.data		= MPLS_PERDEV_SYSCTL_OFFSET(input_enabled),
  	},
 +	MPLS_SETTING(icmp, SYSCTL_ZERO, SYSCTL_TWO),
@@ -663,7 +687,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	MPLS_SETTING(tc_to_dscp, SYSCTL_NEG_ONE, &dscp_max),
  };
  
-@@ -1397,6 +1575,8 @@
+@@ -1397,6 +1587,8 @@
  	for (i = 0; i < table_size; i++) {
  		table[i].data = (char *)mdev + (uintptr_t)table[i].data;
 -		table[i].extra1 = mdev;
@@ -674,13 +698,13 @@ diff --git a/af_mpls.c b/af_mpls.c
 +		}
  	}
  
-@@ -1435,4 +1615,5 @@
+@@ -1435,4 +1627,5 @@
  static struct mpls_dev *mpls_add_dev(struct net_device *dev)
  {
 +	struct mpls_dev_ext *ext;
  	struct mpls_dev *mdev;
  	int err = -ENOMEM;
-@@ -1442,5 +1623,12 @@
+@@ -1442,5 +1635,12 @@
  
 -	mdev = kzalloc(sizeof(*mdev), GFP_KERNEL);
 -	if (!mdev)
@@ -695,13 +719,13 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	for (i = 0; i < ARRAY_SIZE(ext->dscp_to_tc); i++)
 +		ext->dscp_to_tc[i] = i >> 3;
  
-@@ -1490,4 +1678,5 @@
+@@ -1490,4 +1690,5 @@
  		struct mpls_route *rt = rtnl_dereference(platform_label[index]);
  		bool nh_del = false;
 +		u16 weight = 0;
  		u8 alive = 0;
  
-@@ -1512,11 +1701,12 @@
+@@ -1512,11 +1713,12 @@
  
  			if (nh_del) {
 -				size_t size = sizeof(*rt) + rt->rt_nhn *
@@ -717,7 +741,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +				memcpy(rt, orig, size + offsetof(struct mpls_route_ext, stats));
  			}
  		}
-@@ -1543,8 +1733,11 @@
+@@ -1543,8 +1745,11 @@
  				WRITE_ONCE(nh->nh_flags, nh_flags);
  next:
 -			if (!(nh_flags & (RTNH_F_DEAD | RTNH_F_LINKDOWN)))
@@ -730,7 +754,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +		WRITE_ONCE(mpls_route_ext(rt)->live_weight, weight);
  		WRITE_ONCE(rt->rt_nhn_alive, alive);
  
-@@ -1561,28 +1754,28 @@
+@@ -1561,28 +1766,28 @@
  	struct net *net = dev_net(dev);
  	unsigned index;
 -	u8 alive;
@@ -768,7 +792,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +		WRITE_ONCE(mpls_route_ext(rt)->live_weight, weight);
  		WRITE_ONCE(rt->rt_nhn_alive, alive);
  	}
-@@ -1769,4 +1962,13 @@
+@@ -1769,4 +1974,13 @@
  
  		switch (dec.label) {
 +		case MPLS_LABEL_EXTENSION:
@@ -782,7 +806,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +			break;
  		case MPLS_LABEL_IMPLNULL:
  			/* RFC3032: This is a label that an LSR may
-@@ -1865,4 +2067,26 @@
+@@ -1865,4 +2079,26 @@
  			cfg->rc_ifindex = nla_get_u32(nla);
  			break;
 +		case RTA_METRICS:
@@ -809,7 +833,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +		}
  		case RTA_NEWDST:
  			if (nla_get_labels(nla, MAX_NEW_LABELS,
-@@ -1969,4 +2193,12 @@
+@@ -1969,4 +2205,12 @@
  }
  
 +static int mpls_put_mtu(struct sk_buff *skb, const struct mpls_route *rt)
@@ -822,28 +846,28 @@ diff --git a/af_mpls.c b/af_mpls.c
 +
  static int mpls_dump_route(struct sk_buff *skb, u32 portid, u32 seq, int event,
  			   u32 label, struct mpls_route *rt, int flags)
-@@ -1993,4 +2225,6 @@
+@@ -1993,4 +2237,6 @@
  	if (nla_put_labels(skb, RTA_DST, 1, &label))
  		goto nla_put_failure;
 +	if (mpls_put_mtu(skb, rt) < 0)
 +		goto nla_put_failure;
  
  	if (rt->rt_ttl_propagate != MPLS_TTL_PROP_DEFAULT) {
-@@ -2002,5 +2236,5 @@
+@@ -2002,5 +2248,5 @@
  			goto nla_put_failure;
  	}
 -	if (rt->rt_nhn == 1) {
 +	if (rt->rt_nhn == 1 && !rt->rt_nh->nh_reserved1) {
  		const struct mpls_nh *nh = rt->rt_nh;
  
-@@ -2040,4 +2274,6 @@
+@@ -2040,4 +2286,6 @@
  
  			rtnh->rtnh_ifindex = dev->ifindex;
 +			rtnh->rtnh_flags = 0;
 +			rtnh->rtnh_hops = nh->nh_reserved1;
  			if (nh->nh_flags & RTNH_F_LINKDOWN) {
  				rtnh->rtnh_flags |= RTNH_F_LINKDOWN;
-@@ -2228,5 +2464,8 @@
+@@ -2228,5 +2476,8 @@
  		+ nla_total_size(1);			/* RTA_TTL_PROPAGATE */
  
 -	if (rt->rt_nhn == 1) {
@@ -853,27 +877,27 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	if (rt->rt_nhn == 1 && !rt->rt_nh->nh_reserved1) {
  		struct mpls_nh *nh = rt->rt_nh;
  
-@@ -2447,5 +2686,5 @@
+@@ -2447,5 +2698,5 @@
  	}
  
 -	nh = mpls_select_multipath(rt, skb);
 +	nh = mpls_select_multipath(rt, skb, NULL);
  	if (!nh) {
  		err = -ENETUNREACH;
-@@ -2478,4 +2717,6 @@
+@@ -2478,4 +2729,6 @@
  	if (nla_put_labels(skb, RTA_DST, 1, &in_label))
  		goto nla_put_failure;
 +	if (mpls_put_mtu(skb, rt) < 0)
 +		goto nla_put_failure;
  
  	if (nh->nh_labels &&
-@@ -2513,4 +2754,5 @@
+@@ -2513,4 +2766,5 @@
  	struct mpls_route __rcu **labels = NULL, **old;
  	struct mpls_route *rt0 = NULL, *rt2 = NULL;
 +	struct mpls_route *rt7 = NULL;
  	unsigned index;
  
-@@ -2522,4 +2764,19 @@
+@@ -2522,4 +2776,19 @@
  
  	/* In case the predefined labels need to be populated */
 +	if (limit > MPLS_LABEL_ENTROPY) {
@@ -893,7 +917,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	}
  	if (limit > MPLS_LABEL_IPV4NULL) {
  		struct net_device *lo = net->loopback_dev;
-@@ -2568,4 +2825,8 @@
+@@ -2568,4 +2837,8 @@
  
  	/* If needed set the predefined labels */
 +	if (old_limit <= MPLS_LABEL_ENTROPY && limit > MPLS_LABEL_ENTROPY) {
@@ -902,20 +926,20 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	}
  	if ((old_limit <= MPLS_LABEL_IPV6NULL) &&
  	    (limit > MPLS_LABEL_IPV6NULL)) {
-@@ -2588,4 +2849,5 @@
+@@ -2588,4 +2861,5 @@
  	mpls_rt_free(rt2);
  	mpls_rt_free(rt0);
 +	mpls_rt_free(rt7);
  
  	if (old) {
-@@ -2598,4 +2860,6 @@
+@@ -2598,4 +2872,6 @@
  	mpls_rt_free(rt0);
  nort0:
 +	mpls_rt_free(rt7);
 +nort7:
  	kvfree(labels);
  nolabels:
-@@ -2684,4 +2948,9 @@
+@@ -2684,4 +2960,9 @@
  		return -ENOMEM;
  	}
 +	if (mpls_stats_init(net)) {
@@ -925,18 +949,18 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	}
  
  	return 0;
-@@ -2695,4 +2964,5 @@
+@@ -2695,4 +2976,5 @@
  	unsigned int index;
  
 +	mpls_stats_exit(net);
  	table = net->mpls.ctl->ctl_table_arg;
  	unregister_net_sysctl_table(net->mpls.ctl);
-@@ -2716,3 +2986,3 @@
+@@ -2716,3 +2998,3 @@
  		mpls_notify_route(net, index, rt, NULL, NULL);
 -		mpls_rt_free(rt);
 +		mpls_retire_route(rt);
  	}
-@@ -2799,3 +3069,4 @@
+@@ -2799,3 +3081,4 @@
  MODULE_DESCRIPTION("MultiProtocol Label Switching");
  MODULE_LICENSE("GPL v2");
 +MODULE_VERSION("0.2.0");

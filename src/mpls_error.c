@@ -162,6 +162,7 @@ static bool mpls_fragment(struct sk_buff *skb, const struct mpls_path *path,
 		     path->nh->nh_labels * MPLS_HLEN, mtu - hlen, false, &state);
 	while (state.left) {
 		struct sk_buff *frag = ip_frag_next(skb, &state);
+		enum skb_drop_reason reason;
 
 		if (IS_ERR(frag))
 			return false;
@@ -171,8 +172,9 @@ static bool mpls_fragment(struct sk_buff *skb, const struct mpls_path *path,
 		}
 		memcpy(skb_push(frag, inner), stack + path->pop_bytes / MPLS_HLEN, inner);
 		skb_reset_network_header(frag);
-		if (mpls_xmit(frag, path)) {
-			kfree_skb(frag);
+		reason = mpls_xmit(frag, path);
+		if (reason) {
+			kfree_skb_reason(frag, reason);
 			return false;
 		}
 	}
@@ -407,6 +409,7 @@ static void mpls_send_error(struct sk_buff *skb, struct mpls_path *path,
 	}
 	if (via_lsp) {
 		int start = path->pop_bytes / MPLS_HLEN;
+		enum skb_drop_reason reason;
 		int i;
 
 		/* Only the transport stack gets a fresh TTL, never the RFC 4950 copy. */
@@ -425,8 +428,9 @@ static void mpls_send_error(struct sk_buff *skb, struct mpls_path *path,
 		/* A new ICMP packet has not experienced the original congestion. */
 		if (path->ecn)
 			path->dec.tc &= ~1;
-		if (mpls_xmit(reply, path))
-			goto drop;
+		reason = mpls_xmit(reply, path);
+		if (reason)
+			kfree_skb_reason(reply, reason);
 	} else if (v6) {
 		ip6_local_out(net, NULL, reply);
 	} else {

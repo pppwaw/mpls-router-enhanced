@@ -177,6 +177,13 @@ On kernels that publish the label table and its size under a sequence
 counter, readers use RCU. Older kernels use the routing lock. A dump can
 span several reads and reflect route updates between rows.
 
+The `skb:kfree_skb` tracepoint reports forwarding failures. Filter by
+`mpls_forward` in the `mpls_router` module to distinguish a short header
+(`PKT_TOO_SMALL`), an invalid protocol or entropy pair (`INVALID_PROTO`),
+and a congestion mark on Not-ECT traffic (`IP_TUNNEL_ECN`). On the tested
+6.12 and 6.18 kernels TTL expiry uses `IP_INHDR`. Use `ttl_expired` for the
+specific label count.
+
 ## RFC coverage
 
 The table describes data-plane behavior and its limits. It makes no claim
