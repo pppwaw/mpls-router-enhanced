@@ -963,5 +963,5 @@ diff --git a/af_mpls.c b/af_mpls.c
 @@ -2799,3 +3081,4 @@
  MODULE_DESCRIPTION("MultiProtocol Label Switching");
  MODULE_LICENSE("GPL v2");
-+MODULE_VERSION("0.2.0");
++MODULE_VERSION("0.2.1");
  MODULE_ALIAS_NETPROTO(PF_MPLS);

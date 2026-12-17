@@ -1,3 +1,12 @@
+mpls-router-enhanced (0.2.1-1) unstable; urgency=medium
+
+  * Cache live multipath weights and allocate label counters on first use.
+  * Read label statistics under RCU on kernels with a table sequence counter.
+  * Harden ICMP handling and report more precise packet drop reasons.
+  * Test weighted failover, ICMP limits and concurrent label table updates.
+
+ -- pppwaw <pppwaw@users.noreply.github.com>  Thu, 17 Dec 2026 15:06:37 +0800
+
 mpls-router-enhanced (0.2.0-1) unstable; urgency=medium
 
   * Rename the DKMS registration and replace the old mpls-router-dkms package.

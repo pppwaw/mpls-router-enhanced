@@ -10,15 +10,17 @@ Only the router module is compiled locally.
 
 The target kernel needs `CONFIG_MPLS_ROUTING=m`, `CONFIG_IPV6=y`, matching
 headers and matching kernel source. A built-in MPLS router cannot be replaced
-by DKMS. Download the `.deb` and its `.sha256` file from
-[GitHub Releases](https://github.com/pppwaw/mpls-router-enhanced/releases).
+by DKMS. Download the matching `.deb` and `.sha256` files from
+[GitHub Releases](https://github.com/pppwaw/mpls-router-enhanced/releases)
+or the [Packages run](https://github.com/pppwaw/mpls-router-enhanced/actions/workflows/packages.yml)
+for your branch.
 On Debian 13 with Linux 6.12, run these commands from the package directory.
 
 ```sh
-sha256sum -c mpls-router-enhanced-dkms_0.2.0-1_all.deb.sha256
+sha256sum -c mpls-router-enhanced-dkms_0.2.1-1_all.deb.sha256
 k=$(uname -r)
 grep -E '^CONFIG_(MPLS_ROUTING|IPV6)=' "/boot/config-$k"
-sudo apt install "linux-headers-$k" linux-source-6.12 ./mpls-router-enhanced-dkms_0.2.0-1_all.deb
+sudo apt install "linux-headers-$k" linux-source-6.12 ./mpls-router-enhanced-dkms_0.2.1-1_all.deb
 dkms status -m mpls-router-enhanced
 modinfo -k "$k" -n mpls_router
 modinfo -k "$k" -F version mpls_router
@@ -26,7 +28,7 @@ modinfo -k "$k" -F version mpls_router
 
 For 6.18, use the corresponding 6.18 source. Check that DKMS reports
 `installed` for the target kernel, the module path contains `updates/dkms/`
-and the version is `0.2.0`. Secure Boot requires a trusted DKMS signing key.
+and the version is `0.2.1`. Secure Boot requires a trusted DKMS signing key.
 The package replaces `mpls-router-dkms` 0.1.0. If you registered that version
 manually, remove the old registration with
 `sudo dkms remove -m mpls-router -v 0.1.0 --all` before installing.
@@ -222,8 +224,8 @@ tests below require a host running the replacement module.
 
 Only pushing a **new** version tag publishes the tested `.deb` and its
 `.sha256` file to GitHub Releases. The tag must match the upstream or full
-Debian version in `debian/changelog`. For example, `0.2.0-1` accepts
-`v0.2.0` or `v0.2.0-1`. Use a new Debian revision for packaging changes.
+Debian version in `debian/changelog`. For example, `0.2.1-1` accepts
+`v0.2.1` or `v0.2.1-1`. Use a new Debian revision for packaging changes.
 Existing releases are left intact.
 
 From this source directory, build the Debian package with the following
@@ -246,10 +248,10 @@ changes.
 Verify `dkms status` for each kernel after updates. Unsupported kernels,
 configurations and missing or mismatched sources can leave a kernel without
 the replacement. After correcting the source or headers, retry with
-`sudo dkms install -m mpls-router-enhanced -v 0.2.0 -k "$k"`.
+`sudo dkms install -m mpls-router-enhanced -v 0.2.1 -k "$k"`.
 For manual registration with a complete source tree, use
 `sudo dkms install ./src -k "$(uname -r)"` and later
-`sudo dkms remove -m mpls-router-enhanced -v 0.2.0 --all`.
+`sudo dkms remove -m mpls-router-enhanced -v 0.2.1 --all`.
 Use one installation method per machine.
 
 On a test host running the replacement, enable support for network
@@ -267,15 +269,15 @@ checksums, label stacks, VRF isolation, fragmentation, learned PMTU, QoS,
 entropy and weighted failover. They also read counters while resizing the
 label table and replacing routes. When the running kernel's build tree
 contains `Module.symvers`, the tests check peer limiting against its exports.
-With IP multipath enabled they compare
-336 MPLS path choices against `ip route get` across two seeds, both IP
-families, TCP and UDP, and equal and unequal weights.
+With IP multipath enabled they compare 336 MPLS path choices against
+`ip route get` across two seeds, both IP families, TCP and UDP, and
+equal and unequal weights.
 
-Version 0.2.0 was tested in x86-64 QEMU on Debian
-`6.12.107+deb13-amd64`, `6.12.121+deb13-amd64` and upstream `6.18.67`
-with KASAN, UBSAN and lock debugging. The two Debian kernels also passed
-a separate AWGE tunnel test. Other kernels and vendor builds need their
-own verification.
+The packaged 0.2.1 module was tested in x86-64 QEMU on Debian
+`6.12.107+deb13-amd64` and `6.12.121+deb13-amd64`, and on upstream
+`6.18.67` with KASAN, UBSAN and lock debugging. The two Debian kernels
+also passed a separate AWGE tunnel test. Other kernels and vendor builds
+need their own verification.
 
 ## Related work
 
