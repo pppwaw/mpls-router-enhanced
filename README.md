@@ -84,7 +84,9 @@ Both modes require a usable source address and never fall back to each other.
 Mode 2 sends directly through MPLS, bypassing the generating router's IP
 OUTPUT chain. IPv6 needs a routable source beyond the local link. The kernel
 ICMP budget applies per namespace. Time Exceeded also uses peer rate limits
-when the kernel exports `inet_getpeer` and `inet_peer_xrlim_allow`.
+when the kernel exports `inet_getpeer` and `inet_peer_xrlim_allow`. A zero
+peer interval skips the peer lookup. IPv4 Fragmentation Needed and IPv6
+Packet Too Big bypass the peer limit and still use the namespace budget.
 
 ## Forwarding and multipath
 

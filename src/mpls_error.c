@@ -188,19 +188,20 @@ static bool mpls_rate_allow(struct sk_buff *skb, bool v6, bool too_big)
 #ifdef MPLS_HAVE_INETPEER
 	if (!too_big) {
 		struct inet_peer *peer;
-		int delay;
+		int delay = v6 ? READ_ONCE(net->ipv6.sysctl.icmpv6_time) :
+				 READ_ONCE(net->ipv4.sysctl_icmp_ratelimit);
 
-		if (v6) {
+		if (!delay)
+			goto consume;
+		if (v6)
 			peer = inet_getpeer_v6(net->ipv6.peers, &ipv6_hdr(skb)->saddr);
-			delay = READ_ONCE(net->ipv6.sysctl.icmpv6_time);
-		} else {
+		else
 			peer = inet_getpeer_v4(net->ipv4.peers, ip_hdr(skb)->saddr,
 					       l3mdev_master_ifindex_rcu(skb->dev));
-			delay = READ_ONCE(net->ipv4.sysctl_icmp_ratelimit);
-		}
 		if (!inet_peer_xrlim_allow(peer, delay))
 			return false;
 	}
+consume:
 #endif
 	icmp_global_consume(net);
 	return true;
@@ -388,7 +389,8 @@ static void mpls_send_error(struct sk_buff *skb, struct mpls_path *path,
 		goto drop;
 	out = via_lsp ? path->dev : skb_dst_dev_rcu(reply);
 	if (!via_lsp) {
-		if (l3mdev_master_ifindex_rcu(out) != l3mdev_master_ifindex_rcu(skb->dev))
+		if (!out ||
+		    l3mdev_master_ifindex_rcu(out) != l3mdev_master_ifindex_rcu(skb->dev))
 			goto drop;
 		limit = min(limit, dst_mtu(skb_dst(reply)));
 	}
@@ -442,7 +444,7 @@ static bool mpls_exception_one(struct sk_buff *skb, struct mpls_path *path,
 	int bytes, inner;
 
 	bytes = mpls_pull_stack(skb, stack);
-	if (bytes < path->pop_bytes)
+	if (!bytes || bytes < path->pop_bytes)
 		return false;
 	inner = bytes - path->pop_bytes;
 	if (mtu) {
