@@ -32,7 +32,8 @@ struct mpls_label_stats {
 /* Private storage after the variable-length array of nexthops. */
 struct mpls_route_ext {
 	u32 mtu;
-	u16 weight;
+	u16 live_weight;
+	bool weighted;
 	bool has_eli;
 	struct mpls_label_stats stats;
 };

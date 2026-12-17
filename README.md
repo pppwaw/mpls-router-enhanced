@@ -139,8 +139,11 @@ when recreating an interface.
   recomputes the inner hash because a cached hash can describe the tunnel.
 * Unequal weights or an IP hash policy select a range using the kernel's
   `reciprocal_scale()` and the IP FIB's 31-bit rounding. MPLS keeps its
-  own active nexthop list and label operations. Neighbor reachability,
-  hardware hashes and different member ordering can change the result.
+  own active nexthop list and label operations. The router caches the sum
+  of usable weights when installing a route and updates it on link and
+  device changes. A failed path needs no extra scan per packet.
+  Neighbor reachability, hardware hashes and different member ordering
+  can change the result.
   Changing membership may move flows. Linux
   [resilient nexthop groups](https://docs.kernel.org/networking/nexthop-group-resilient.html)
   and `RTA_NH_ID` are outside this module.
