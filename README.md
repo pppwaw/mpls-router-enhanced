@@ -264,7 +264,10 @@ The package includes the same tests under
 `/usr/share/doc/mpls-router-enhanced-dkms/examples/`. They create and
 remove three namespaces. Checks cover dual-stack traceroute, packet
 checksums, label stacks, VRF isolation, fragmentation, learned PMTU, QoS,
-entropy, counters and link changes. With IP multipath enabled they compare
+entropy and weighted failover. They also read counters while resizing the
+label table and replacing routes. When the running kernel's build tree
+contains `Module.symvers`, the tests check peer limiting against its exports.
+With IP multipath enabled they compare
 336 MPLS path choices against `ip route get` across two seeds, both IP
 families, TCP and UDP, and equal and unequal weights.
 

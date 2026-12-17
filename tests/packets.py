@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from struct import pack, unpack
 
@@ -163,7 +164,9 @@ def ports(packet, sport, dport=443):
 expired = label(100, 1, tc=3)
 assert MODE.read_text().strip() == "0"
 send(expired + ipv4())
-assert receive(a, IP, 0.15) is None
+send(label(100, 5) + ipv4(1400, flags=0))
+send(label(100, 5) + ipv6(1400))
+assert receive(a, (IP, IP6), 0.15) is None and receive(b, MPLS, 0.15) is None
 MODE.write_text("1")
 MODE.with_name("input").write_text("0")
 send(expired + ipv4())
@@ -178,7 +181,10 @@ inner = label(333, 64, tc=3)
 assert forward(label(101, 5, False) + inner, ipv4()) == label(333, 4, tc=3) + ipv4()
 assert forward(label(103, 5, False) + inner, ipv4()) == inner + ipv4()
 assert forward(label(101, 5), ipv4(), IP)[8] == 4
+assert forward(label(103, 5), ipv4(), IP)[8] == 41
 assert forward(label(103, 5), ipv6(), IP6)[7] == 41
+assert forward(label(101, 5), ipv6(), IP6)[7] == 4
+assert forward(label(2, 5, False) + label(100, 22), ipv4()) == label(200, 4) + ipv4()
 assert forward(label(104, 5, False) + label(100, 22), ipv4()) == label(200, 4) + ipv4()
 assert forward(label(0, 5, False) + label(100, 22), ipv6()) == label(200, 4) + ipv6()
 entropy = label(7, 6, False) + label(12345, 0)
@@ -211,6 +217,8 @@ dscp_to_tc = MODE.with_name("dscp_to_tc")
 tc_to_dscp = MODE.with_name("tc_to_dscp")
 use_dscp = MODE.with_name("use_dscp")
 assert tc_map.read_text().split() == list("01234567")
+for tc in range(8):
+    assert forward(label(100, 8, tc=tc), ipv4()) == label(200, 7, tc=tc) + ipv4()
 assert tc_to_dscp.read_text().split() == ["-1"] * 8
 tc_map.write_text("4 4 4 4 4 4 4 4")
 assert forward(label(100, 8, tc=6), ipv4()) == label(200, 7, tc=4) + ipv4()
@@ -274,6 +282,10 @@ flows = [ipv4(dst=f"198.51.100.{i}") for i in range(1, 17)]
 assert {ecmp(pkt) for pkt in flows} == {210, 211}
 policy.write_text("1")
 assert len({ecmp(pkt) for pkt in flows + [ipv6()]}) == 1
+# BOS on the first label must not skip hashing that label.
+for incoming in range(120, 136):
+    multipath(incoming, (210, 1), (211, 1))
+assert {ecmp(ipv4(), incoming=i) for i in range(120, 136)} == {210, 211}
 deep = label(300, 60, False) * 3 + label(7, 60, False)
 assert {ecmp(ipv4(), deep + label(el, 0)) for el in range(32, 48)} == {210, 211}
 policy.write_text("0")
@@ -323,6 +335,9 @@ assert {ecmp(ipv6(flow=n)) for n in range(32)} == {210, 211}
 hash_policy.write_text("1")
 print("IPv4/IPv6 L4 and L3 hashing, entropy precedence and fragment affinity passed")
 
+multipath(107, (210, 256))
+assert route_weights(107) == [256]
+assert ecmp(ipv4(), incoming=107) == 210
 multipath(107, (210, 1), (211, 3))
 assert route_weights(107) == [1, 3]
 counts = [ecmp(ports(ipv4(proto=17), n), incoming=107) for n in range(20000, 20512)]
@@ -423,7 +438,18 @@ MODE.write_text("2")
 limited = forward(label(108, 1), ipv4(800))
 assert len(limited) == 420
 check_error(limited[8:], label(108, 1), ipv4(800), 0)
+# A short quote can still carry the mandatory IP fields without the extension.
+ip_cmd(*route, 100)
+limited = forward(label(108, 1), ipv4(800))
+assert len(limited) == 100 and limited[28:30] == bytes([11, 0])
+assert limited[32:36] == bytes(4) and limited[36:] == ipv4(800)[:64]
+assert checksum(limited[28:]) == 0
 MODE.write_text("1")
+ip_cmd("-f", "mpls", "route", "add", 111, "as", "/".join(["200"] * 20),
+       "via", "inet", "10.0.2.2", "dev", "v2", "mtu", 68)
+send(label(111, 5) + ipv4())
+assert receive(b, MPLS, 0.15) is None and receive(a, IP, 0.15) is None
+assert label_stats()[111]["mtu_exceeded"] == label_stats()[111]["drops"] == 1
 print("MPLS route MTU, tunnel reply size and per-label accounting passed")
 
 # A link flap must update the thresholds. Unregistering one nexthop clones
@@ -431,11 +457,25 @@ print("MPLS route MTU, tunnel reply size and per-label accounting passed")
 ip_cmd("link", "add", "alt", "type", "veth", "peer", "name", "peer")
 ip_cmd("link", "set", "alt", "up")
 ip_cmd("addr", "add", "10.0.3.1/30", "dev", "alt")
+ip_cmd("-f", "mpls", "route", "add", 112, "as", 212, "via", "inet", "10.0.3.2", "dev", "alt")
+send(label(112, 8) + ipv4())
+assert receive(b, MPLS, 0.15) is None
+assert label_stats()[112]["no_nexthop"] == label_stats()[112]["drops"] == 1
 ip_cmd("-f", "mpls", "route", "add", 109, "mtu", 1320,
        "nexthop", "as", 209, "via", "inet", "10.0.2.2", "dev", "v2", "weight", 1,
        "nexthop", "as", 219, "via", "inet", "10.0.3.2", "dev", "alt", "weight", 256)
 assert route_weights(109) == [1, 256]
 assert {ecmp(p, incoming=109) for p in flows} == {209}
+# Removing a failed member must preserve the relative weights of both survivors.
+hash_policy.write_text("1")
+multipath(113, (213, 1), (214, 3))
+expected = [ecmp(p, incoming=113) for p in ports4]
+assert set(expected) == {213, 214}
+ip_cmd("-f", "mpls", "route", "add", 114,
+       "nexthop", "as", 213, "via", "inet", "10.0.2.2", "dev", "v2", "weight", 1,
+       "nexthop", "as", 219, "via", "inet", "10.0.3.2", "dev", "alt", "weight", 256,
+       "nexthop", "as", 214, "via", "inet", "10.0.2.2", "dev", "v2", "weight", 3)
+assert [ecmp(p, incoming=114) for p in ports4] == expected
 ip_cmd("link", "set", "peer", "up")
 ip_cmd("neigh", "replace", "10.0.3.2", "lladdr", Path("/sys/class/net/peer/address").read_text().strip(),
        "nud", "permanent", "dev", "alt")
@@ -448,8 +488,11 @@ ip_cmd("link", "set", "alt", "down")
 while receive(b, MPLS, 0.05):
     pass
 assert {ecmp(p, incoming=109) for p in flows} == {209}
+assert [ecmp(p, incoming=114) for p in ports4] == expected
 ip_cmd("link", "del", "alt")
-assert 109 not in label_stats()
+assert label_stats().keys().isdisjoint({109, 112, 114})
+assert [ecmp(p, incoming=114) for p in ports4] == expected
+hash_policy.write_text("0")
 assert ecmp(ipv4(), incoming=109) == 209
 error(label(109, 8), ipv6(1317), 1316)
 batch = "".join(f"route add {i} as 216 via inet 10.0.2.2 dev v2\n" for i in range(600, 850))
@@ -462,9 +505,33 @@ stats.write_text("0")
 assert ecmp(ipv4(), incoming=600) == 216 and label_stats() == rows
 print("Weight bounds, link failover and device removal passed")
 
+
+def resize_table():
+    limit = Path("/proc/sys/net/mpls/platform_labels")
+    assert limit.read_text().strip() == "1000"
+    for _ in range(32):
+        limit.write_text("4096")
+        limit.write_text("1000")
+
+
+# Keep the dump larger than one page while counters are allocated and retired.
+stats.write_text("1")
+batch = "route replace 600 as 216 via inet 10.0.2.2 dev v2\n" * 256
+with ThreadPoolExecutor(2) as jobs:
+    resize = jobs.submit(resize_table)
+    replace = jobs.submit(subprocess.run, ["ip", "-f", "mpls", "-batch", "-"],
+                          text=True, input=batch, check=True)
+    for _ in range(32):
+        assert ecmp(ipv4(), incoming=600) == 216
+        assert label_stats()[849] == rows[849]
+    resize.result()
+    replace.result()
+assert ecmp(ipv4(), incoming=600) == 216
+assert label_stats()[600]["packets"] >= 1
+print("Concurrent LFIB resize, route replacement and counter reads passed")
+
 # UDP_SEGMENT delivers three datagrams to P in one skb on GSO-capable veth.
 ip_cmd("-f", "mpls", "route", "add", 110, "as", 210, "via", "inet", "10.0.2.2", "dev", "v2")
-stats.write_text("1")
 for af, dest, gateway, proto, hlen in (
         (socket.AF_INET, "198.51.100.66", "10.0.1.2", IP, 20),
         (socket.AF_INET6, "2001:db8:3::66", "2001:db8:1::2", IP6, 40)):
@@ -505,7 +572,10 @@ assert receive(a, (IP, IP6), 0.2) is None
 MODE.write_text("1")
 print("LSP return labels and original ICMP quotes passed")
 
-for bad in (expired + b"\x45", expired + ipv4()[:30], expired + b"\x60" * 40,
+for bad in (b"\0\0", label(101, 8, False) + label(7, 55, False),
+            label(101, 5) + ipv6()[:24], label(101, 5) + b"\x44" + bytes(19),
+            label(101, 5) + bytes(20), expired + b"\x45", expired + ipv4()[:30],
+            expired + b"\x60" * 40,
             expired + ipv4(src="0.0.0.0"), expired + ipv4(dst="224.0.0.1"),
             expired + ipv4(flags=1), expired + ipv4(proto=1)[:20] + bytes([3]) + bytes(23),
             expired + ipv6(proto=58), expired + ipv6(proto=0)[:40] + bytes([58]) + bytes(31),
@@ -518,6 +588,31 @@ for bad in (expired + b"\x45", expired + ipv4()[:30], expired + b"\x60" * 40,
 assert receive(a, (IP, IP6), 0.2) is None
 assert receive(b, (MPLS, IP, IP6), 0.2) is None
 print("Invalid, unknown and recursive ICMP inputs were suppressed")
+
+# A peer that has exhausted its TTL error budget still needs PMTU feedback.
+symvers = Path("/lib/modules") / os.uname().release / "build/Module.symvers"
+peer_limit = None
+if symvers.is_file():
+    with symvers.open() as exports:
+        symbols = {row.split()[1] for row in exports if row.strip()}
+    peer_limit = {"inet_getpeer", "inet_peer_xrlim_allow"} <= symbols
+
+for filename, proto, make_ip in (("ipv4/icmp_ratelimit", IP, ipv4),
+                                 ("ipv6/icmp/ratelimit", IP6, ipv6)):
+    limit = Path("/proc/sys/net") / filename
+    limit.write_text("60000")
+    for _ in range(12):
+        send(expired + make_ip())
+    count = 0
+    while receive(a, proto, 0.2):
+        count += 1
+    assert 0 < count <= 12, count
+    if peer_limit is not None:
+        assert (count < 12) == peer_limit, (count, peer_limit)
+    error(label(100, 5), make_ip(1400), 1392)
+    limit.write_text("0")
+    error(expired, make_ip())
+    print(f"{filename}: {count}/12 TTL replies, PMTU and disabled peer limit passed")
 
 # Direct replies must use the ingress VRF even when the main table has a route.
 ip_cmd("link", "add", "blue", "type", "vrf", "table", "123")
