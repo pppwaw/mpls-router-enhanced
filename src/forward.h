@@ -35,7 +35,7 @@ struct mpls_route_ext {
 	u16 live_weight;
 	bool weighted;
 	bool has_eli;
-	struct mpls_label_stats stats;
+	struct mpls_label_stats *stats;
 };
 
 static inline size_t mpls_route_bytes(u8 count, u8 stride)
@@ -61,6 +61,8 @@ struct mpls_path {
 	bool ecn;
 };
 
+struct mpls_label_stats *mpls_label_account(struct mpls_route_ext *info,
+					    unsigned int len);
 int mpls_stats_init(struct net *net);
 void mpls_stats_exit(struct net *net);
 u32 mpls_flow_hash(const struct sk_buff *skb, unsigned int offset, u32 fallback, int policy);

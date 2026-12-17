@@ -161,7 +161,9 @@ sudo cat /proc/net/mpls_labels
 
 The namespace-local table shows active labels with `packets`, `bytes`,
 `ttl_expired`, `mtu_exceeded`, `no_nexthop` and `drops`. Enabled inputs
-share the counters for each route. Bytes include received labels and exclude
+share the counters for each route. The first counted packet allocates the
+counters. Under memory pressure a packet can go uncounted without affecting
+forwarding. Bytes include received labels and exclude
 link headers. A GSO aggregate counts as one received packet. An oversized
 packet forwarded as fragments increments `mtu_exceeded` without a drop.
 Neighbor failures after handoff are outside this count. Unknown labels use

@@ -2,9 +2,31 @@
 #include <linux/proc_fs.h>
 #include <linux/rtnetlink.h>
 #include <linux/seq_file_net.h>
+#include <linux/slab.h>
 #include <net/net_namespace.h>
 
 #include "forward.h"
+
+struct mpls_label_stats *mpls_label_account(struct mpls_route_ext *info,
+					    unsigned int len)
+{
+	struct mpls_label_stats *stats = READ_ONCE(info->stats);
+
+	if (!stats) {
+		struct mpls_label_stats *new;
+
+		new = kzalloc(sizeof(*new), GFP_NOWAIT);
+		if (!new)
+			return NULL;
+		if (try_cmpxchg(&info->stats, &stats, new))
+			stats = new;
+		else
+			kfree(new);
+	}
+	atomic64_inc(&stats->packets);
+	atomic64_add(len, &stats->bytes);
+	return stats;
+}
 
 struct mpls_iterator {
 	struct seq_net_private net;
@@ -34,12 +56,16 @@ static void *mpls_stats_find(struct seq_file *seq, loff_t *pos)
 	if (!*pos)
 		return SEQ_START_TOKEN;
 	for (; *pos <= net->mpls.platform_labels; (*pos)++) {
+		struct mpls_label_stats *stats;
 		struct mpls_route *rt;
 
 		iter->label = *pos - 1;
 		rt = mpls_stats_route(net, iter->label);
-		if (rt && atomic64_read(&mpls_route_ext(rt)->stats.packets))
-			return &mpls_route_ext(rt)->stats;
+		if (!rt)
+			continue;
+		stats = READ_ONCE(mpls_route_ext(rt)->stats);
+		if (stats && atomic64_read(&stats->packets))
+			return stats;
 	}
 	return NULL;
 }

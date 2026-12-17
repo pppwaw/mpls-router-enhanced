@@ -367,7 +367,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	}
  
  	skb_dst_drop(skb);
-@@ -385,16 +480,53 @@
+@@ -385,16 +480,50 @@
  	dec = mpls_entry_decode(hdr);
  
 +	ext = container_of(mdev, struct mpls_dev_ext, base);
@@ -386,11 +386,8 @@ diff --git a/af_mpls.c b/af_mpls.c
 -	nh = mpls_select_multipath(rt, skb);
 -	if (!nh)
 +	info = mpls_route_ext(rt);
-+	if (READ_ONCE(ext->label_stats)) {
-+		stats = &info->stats;
-+		atomic64_inc(&stats->packets);
-+		atomic64_add(skb->len, &stats->bytes);
-+	}
++	if (READ_ONCE(ext->label_stats))
++		stats = mpls_label_account(info, skb->len);
 +	nh = mpls_select_multipath(rt, skb, ext);
 +	if (!nh) {
 +		if (stats)
@@ -414,18 +411,18 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	/* Only fill EL slots provisioned by the control plane. */
 +	if (info->has_eli && READ_ONCE(ext->auto_entropy)) {
 +		u32 hash = mpls_multipath_hash(skb, READ_ONCE(ext->multipath_label_only), 1);
-+
-+		path.entropy = MPLS_LABEL_FIRST_UNRESERVED +
-+			       reciprocal_scale(hash, BIT(20) - MPLS_LABEL_FIRST_UNRESERVED);
-+	}
  
 -	/* Pop the label */
 -	skb_pull(skb, sizeof(*hdr));
++		path.entropy = MPLS_LABEL_FIRST_UNRESERVED +
++			       reciprocal_scale(hash, BIT(20) - MPLS_LABEL_FIRST_UNRESERVED);
++	}
++
 +	/* An exposed ELI and its EL are consumed together below. */
 +	skb_pull(skb, path.pop_bytes);
  	skb_reset_network_header(skb);
  
-@@ -406,63 +538,49 @@
+@@ -406,63 +535,49 @@
  	skb_forward_csum(skb);
  
 -	/* Verify ttl is valid */
@@ -526,7 +523,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	return NET_RX_SUCCESS;
  
  tx_err:
-@@ -474,5 +592,7 @@
+@@ -474,5 +589,7 @@
  	MPLS_INC_STATS(mdev, rx_errors);
  drop:
 -	kfree_skb(skb);
@@ -535,19 +532,19 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	kfree_skb_reason(skb, reason);
  	return NET_RX_DROP;
  }
-@@ -486,4 +606,5 @@
+@@ -486,4 +603,5 @@
  	[RTA_DST]		= { .type = NLA_U32 },
  	[RTA_OIF]		= { .type = NLA_U32 },
 +	[RTA_METRICS]		= { .type = NLA_NESTED },
  	[RTA_TTL_PROPAGATE]	= { .type = NLA_U8 },
  };
-@@ -491,4 +612,5 @@
+@@ -491,4 +609,5 @@
  struct mpls_route_config {
  	u32			rc_protocol;
 +	u32			rc_mtu;
  	u32			rc_ifindex;
  	u8			rc_via_table;
-@@ -515,9 +637,9 @@
+@@ -515,9 +634,9 @@
  	size_t size;
  
 -	size = sizeof(*rt) + num_nh * nh_size;
@@ -559,7 +556,41 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	rt = kzalloc(size + sizeof(struct mpls_route_ext), GFP_KERNEL);
  	if (!rt)
  		return ERR_PTR(-ENOMEM);
-@@ -903,9 +1025,8 @@
+@@ -537,4 +656,25 @@
+ }
+ 
++/* Only published routes have a stable nexthop count and can own counters.
++ * Wait for racing first hits before reading the pointer in the trailer.
++ */
++static void mpls_retire_route_rcu(struct rcu_head *head)
++{
++	struct mpls_route *rt = container_of(head, struct mpls_route, rt_rcu);
++
++	kfree(mpls_route_ext(rt)->stats);
++#ifdef MPLS_HAVE_NH_TRACKER
++	mpls_rt_free_rcu(head);
++#else
++	kfree(rt);
++#endif
++}
++
++static void mpls_retire_route(struct mpls_route *rt)
++{
++	if (rt)
++		call_rcu(&rt->rt_rcu, mpls_retire_route_rcu);
++}
++
+ static void mpls_notify_route(struct net *net, unsigned index,
+ 			      struct mpls_route *old, struct mpls_route *new,
+@@ -566,6 +706,5 @@
+ 	mpls_notify_route(net, index, rt, new, info);
+ 
+-	/* If we removed a route free it now */
+-	mpls_rt_free(rt);
++	mpls_retire_route(rt);
+ }
+ 
+@@ -903,9 +1042,8 @@
  			goto errout;
  
 -		/* neither weighted multipath nor any flags
@@ -572,13 +603,13 @@ diff --git a/af_mpls.c b/af_mpls.c
 +		nh->nh_reserved1 = rtnh->rtnh_hops;
  
  		attrlen = rtnh_attrlen(rtnh);
-@@ -967,4 +1088,5 @@
+@@ -967,4 +1105,5 @@
  	struct net *net = cfg->rc_nlinfo.nl_net;
  	struct mpls_route *rt, *old;
 +	struct mpls_route_ext *info;
  	int err = -EINVAL;
  	u8 max_via_alen;
-@@ -1038,4 +1160,19 @@
+@@ -1038,4 +1177,19 @@
  		goto freert;
  
 +	info = mpls_route_ext(rt);
@@ -598,7 +629,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +
  	mpls_route_update(net, index, rt, &cfg->rc_nlinfo);
  
-@@ -1369,4 +1506,17 @@
+@@ -1369,4 +1523,17 @@
  }
  
 +static int tc_max = 7;
@@ -616,7 +647,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +
  static const struct ctl_table mpls_dev_table[] = {
  	{
-@@ -1377,4 +1527,15 @@
+@@ -1377,4 +1544,15 @@
  		.data		= MPLS_PERDEV_SYSCTL_OFFSET(input_enabled),
  	},
 +	MPLS_SETTING(icmp, SYSCTL_ZERO, SYSCTL_TWO),
@@ -632,7 +663,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	MPLS_SETTING(tc_to_dscp, SYSCTL_NEG_ONE, &dscp_max),
  };
  
-@@ -1397,6 +1558,8 @@
+@@ -1397,6 +1575,8 @@
  	for (i = 0; i < table_size; i++) {
  		table[i].data = (char *)mdev + (uintptr_t)table[i].data;
 -		table[i].extra1 = mdev;
@@ -643,13 +674,13 @@ diff --git a/af_mpls.c b/af_mpls.c
 +		}
  	}
  
-@@ -1435,4 +1598,5 @@
+@@ -1435,4 +1615,5 @@
  static struct mpls_dev *mpls_add_dev(struct net_device *dev)
  {
 +	struct mpls_dev_ext *ext;
  	struct mpls_dev *mdev;
  	int err = -ENOMEM;
-@@ -1442,5 +1606,12 @@
+@@ -1442,5 +1623,12 @@
  
 -	mdev = kzalloc(sizeof(*mdev), GFP_KERNEL);
 -	if (!mdev)
@@ -664,13 +695,13 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	for (i = 0; i < ARRAY_SIZE(ext->dscp_to_tc); i++)
 +		ext->dscp_to_tc[i] = i >> 3;
  
-@@ -1490,4 +1661,5 @@
+@@ -1490,4 +1678,5 @@
  		struct mpls_route *rt = rtnl_dereference(platform_label[index]);
  		bool nh_del = false;
 +		u16 weight = 0;
  		u8 alive = 0;
  
-@@ -1512,11 +1684,12 @@
+@@ -1512,11 +1701,12 @@
  
  			if (nh_del) {
 -				size_t size = sizeof(*rt) + rt->rt_nhn *
@@ -682,11 +713,11 @@ diff --git a/af_mpls.c b/af_mpls.c
 +				rt = kzalloc(size + sizeof(struct mpls_route_ext), GFP_KERNEL);
  				if (!rt)
  					return -ENOMEM;
-+				/* Counters are mutable. Start the replacement at zero. */
++				/* Never share a counter pointer with the old route. */
 +				memcpy(rt, orig, size + offsetof(struct mpls_route_ext, stats));
  			}
  		}
-@@ -1543,8 +1716,11 @@
+@@ -1543,8 +1733,11 @@
  				WRITE_ONCE(nh->nh_flags, nh_flags);
  next:
 -			if (!(nh_flags & (RTNH_F_DEAD | RTNH_F_LINKDOWN)))
@@ -699,7 +730,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +		WRITE_ONCE(mpls_route_ext(rt)->live_weight, weight);
  		WRITE_ONCE(rt->rt_nhn_alive, alive);
  
-@@ -1561,28 +1737,28 @@
+@@ -1561,28 +1754,28 @@
  	struct net *net = dev_net(dev);
  	unsigned index;
 -	u8 alive;
@@ -737,7 +768,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +		WRITE_ONCE(mpls_route_ext(rt)->live_weight, weight);
  		WRITE_ONCE(rt->rt_nhn_alive, alive);
  	}
-@@ -1769,4 +1945,13 @@
+@@ -1769,4 +1962,13 @@
  
  		switch (dec.label) {
 +		case MPLS_LABEL_EXTENSION:
@@ -751,7 +782,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +			break;
  		case MPLS_LABEL_IMPLNULL:
  			/* RFC3032: This is a label that an LSR may
-@@ -1865,4 +2050,26 @@
+@@ -1865,4 +2067,26 @@
  			cfg->rc_ifindex = nla_get_u32(nla);
  			break;
 +		case RTA_METRICS:
@@ -778,7 +809,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +		}
  		case RTA_NEWDST:
  			if (nla_get_labels(nla, MAX_NEW_LABELS,
-@@ -1969,4 +2176,12 @@
+@@ -1969,4 +2193,12 @@
  }
  
 +static int mpls_put_mtu(struct sk_buff *skb, const struct mpls_route *rt)
@@ -791,28 +822,28 @@ diff --git a/af_mpls.c b/af_mpls.c
 +
  static int mpls_dump_route(struct sk_buff *skb, u32 portid, u32 seq, int event,
  			   u32 label, struct mpls_route *rt, int flags)
-@@ -1993,4 +2208,6 @@
+@@ -1993,4 +2225,6 @@
  	if (nla_put_labels(skb, RTA_DST, 1, &label))
  		goto nla_put_failure;
 +	if (mpls_put_mtu(skb, rt) < 0)
 +		goto nla_put_failure;
  
  	if (rt->rt_ttl_propagate != MPLS_TTL_PROP_DEFAULT) {
-@@ -2002,5 +2219,5 @@
+@@ -2002,5 +2236,5 @@
  			goto nla_put_failure;
  	}
 -	if (rt->rt_nhn == 1) {
 +	if (rt->rt_nhn == 1 && !rt->rt_nh->nh_reserved1) {
  		const struct mpls_nh *nh = rt->rt_nh;
  
-@@ -2040,4 +2257,6 @@
+@@ -2040,4 +2274,6 @@
  
  			rtnh->rtnh_ifindex = dev->ifindex;
 +			rtnh->rtnh_flags = 0;
 +			rtnh->rtnh_hops = nh->nh_reserved1;
  			if (nh->nh_flags & RTNH_F_LINKDOWN) {
  				rtnh->rtnh_flags |= RTNH_F_LINKDOWN;
-@@ -2228,5 +2447,8 @@
+@@ -2228,5 +2464,8 @@
  		+ nla_total_size(1);			/* RTA_TTL_PROPAGATE */
  
 -	if (rt->rt_nhn == 1) {
@@ -822,27 +853,27 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	if (rt->rt_nhn == 1 && !rt->rt_nh->nh_reserved1) {
  		struct mpls_nh *nh = rt->rt_nh;
  
-@@ -2447,5 +2669,5 @@
+@@ -2447,5 +2686,5 @@
  	}
  
 -	nh = mpls_select_multipath(rt, skb);
 +	nh = mpls_select_multipath(rt, skb, NULL);
  	if (!nh) {
  		err = -ENETUNREACH;
-@@ -2478,4 +2700,6 @@
+@@ -2478,4 +2717,6 @@
  	if (nla_put_labels(skb, RTA_DST, 1, &in_label))
  		goto nla_put_failure;
 +	if (mpls_put_mtu(skb, rt) < 0)
 +		goto nla_put_failure;
  
  	if (nh->nh_labels &&
-@@ -2513,4 +2737,5 @@
+@@ -2513,4 +2754,5 @@
  	struct mpls_route __rcu **labels = NULL, **old;
  	struct mpls_route *rt0 = NULL, *rt2 = NULL;
 +	struct mpls_route *rt7 = NULL;
  	unsigned index;
  
-@@ -2522,4 +2747,19 @@
+@@ -2522,4 +2764,19 @@
  
  	/* In case the predefined labels need to be populated */
 +	if (limit > MPLS_LABEL_ENTROPY) {
@@ -862,7 +893,7 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	}
  	if (limit > MPLS_LABEL_IPV4NULL) {
  		struct net_device *lo = net->loopback_dev;
-@@ -2568,4 +2808,8 @@
+@@ -2568,4 +2825,8 @@
  
  	/* If needed set the predefined labels */
 +	if (old_limit <= MPLS_LABEL_ENTROPY && limit > MPLS_LABEL_ENTROPY) {
@@ -871,20 +902,20 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	}
  	if ((old_limit <= MPLS_LABEL_IPV6NULL) &&
  	    (limit > MPLS_LABEL_IPV6NULL)) {
-@@ -2588,4 +2832,5 @@
+@@ -2588,4 +2849,5 @@
  	mpls_rt_free(rt2);
  	mpls_rt_free(rt0);
 +	mpls_rt_free(rt7);
  
  	if (old) {
-@@ -2598,4 +2843,6 @@
+@@ -2598,4 +2860,6 @@
  	mpls_rt_free(rt0);
  nort0:
 +	mpls_rt_free(rt7);
 +nort7:
  	kvfree(labels);
  nolabels:
-@@ -2684,4 +2931,9 @@
+@@ -2684,4 +2948,9 @@
  		return -ENOMEM;
  	}
 +	if (mpls_stats_init(net)) {
@@ -894,13 +925,18 @@ diff --git a/af_mpls.c b/af_mpls.c
 +	}
  
  	return 0;
-@@ -2695,4 +2947,5 @@
+@@ -2695,4 +2964,5 @@
  	unsigned int index;
  
 +	mpls_stats_exit(net);
  	table = net->mpls.ctl->ctl_table_arg;
  	unregister_net_sysctl_table(net->mpls.ctl);
-@@ -2799,3 +3052,4 @@
+@@ -2716,3 +2986,3 @@
+ 		mpls_notify_route(net, index, rt, NULL, NULL);
+-		mpls_rt_free(rt);
++		mpls_retire_route(rt);
+ 	}
+@@ -2799,3 +3069,4 @@
  MODULE_DESCRIPTION("MultiProtocol Label Switching");
  MODULE_LICENSE("GPL v2");
 +MODULE_VERSION("0.2.0");
