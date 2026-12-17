@@ -30,37 +30,30 @@ struct mpls_label_stats *mpls_label_account(struct mpls_route_ext *info,
 
 struct mpls_iterator {
 	struct seq_net_private net;
+	struct mpls_route __rcu **table;
+	size_t count;
 	u32 label;
 };
-
-/* Some stable trees protect the LFIB with a per-net mutex instead of RTNL. */
-static struct mpls_route *mpls_stats_route(struct net *net, u32 label)
-{
-	struct mpls_route __rcu **table;
-
-#ifdef mpls_dereference
-	table = mpls_dereference(net, net->mpls.platform_label);
-	return mpls_dereference(net, table[label]);
-#else
-	table = rtnl_dereference(net->mpls.platform_label);
-	return rtnl_dereference(table[label]);
-#endif
-}
 
 /* Position zero is the heading. Each subsequent position is label + 1. */
 static void *mpls_stats_find(struct seq_file *seq, loff_t *pos)
 {
 	struct mpls_iterator *iter = seq->private;
-	struct net *net = seq_file_net(seq);
 
 	if (!*pos)
 		return SEQ_START_TOKEN;
-	for (; *pos <= net->mpls.platform_labels; (*pos)++) {
+	for (; *pos <= iter->count; (*pos)++) {
 		struct mpls_label_stats *stats;
 		struct mpls_route *rt;
 
 		iter->label = *pos - 1;
-		rt = mpls_stats_route(net, iter->label);
+#ifdef MPLS_HAVE_LABEL_SEQ
+		rt = rcu_dereference(iter->table[iter->label]);
+#elif defined(mpls_dereference)
+		rt = mpls_dereference(seq_file_net(seq), iter->table[iter->label]);
+#else
+		rt = rtnl_dereference(iter->table[iter->label]);
+#endif
 		if (!rt)
 			continue;
 		stats = READ_ONCE(mpls_route_ext(rt)->stats);
@@ -72,10 +65,26 @@ static void *mpls_stats_find(struct seq_file *seq, loff_t *pos)
 
 static void *mpls_stats_start(struct seq_file *seq, loff_t *pos)
 {
-#ifdef mpls_dereference
-	mutex_lock(&seq_file_net(seq)->mpls.platform_mutex);
+	struct mpls_iterator *iter = seq->private;
+	struct net *net = seq_file_net(seq);
+#ifdef MPLS_HAVE_LABEL_SEQ
+	unsigned int sequence;
+
+	/* A concurrent resize can publish a smaller table. Match the LFIB reader. */
+	rcu_read_lock();
+	do {
+		sequence = read_seqcount_begin(&net->mpls.platform_label_seq);
+		iter->table = rcu_dereference(net->mpls.platform_label);
+		iter->count = net->mpls.platform_labels;
+	} while (read_seqcount_retry(&net->mpls.platform_label_seq, sequence));
+#elif defined(mpls_dereference)
+	mutex_lock(&net->mpls.platform_mutex);
+	iter->table = mpls_dereference(net, net->mpls.platform_label);
+	iter->count = net->mpls.platform_labels;
 #else
 	rtnl_lock();
+	iter->table = rtnl_dereference(net->mpls.platform_label);
+	iter->count = net->mpls.platform_labels;
 #endif
 	return mpls_stats_find(seq, pos);
 }
@@ -88,7 +97,9 @@ static void *mpls_stats_next(struct seq_file *seq, void *v, loff_t *pos)
 
 static void mpls_stats_stop(struct seq_file *seq, void *v)
 {
-#ifdef mpls_dereference
+#ifdef MPLS_HAVE_LABEL_SEQ
+	rcu_read_unlock();
+#elif defined(mpls_dereference)
 	mutex_unlock(&seq_file_net(seq)->mpls.platform_mutex);
 #else
 	rtnl_unlock();

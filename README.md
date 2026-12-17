@@ -163,13 +163,17 @@ The namespace-local table shows active labels with `packets`, `bytes`,
 `ttl_expired`, `mtu_exceeded`, `no_nexthop` and `drops`. Enabled inputs
 share the counters for each route. The first counted packet allocates the
 counters. Under memory pressure a packet can go uncounted without affecting
-forwarding. Bytes include received labels and exclude
-link headers. A GSO aggregate counts as one received packet. An oversized
+forwarding. Bytes include received labels and exclude link headers.
+A GSO aggregate counts as one received packet. An oversized
 packet forwarded as fragments increments `mtu_exceeded` without a drop.
 Neighbor failures after handoff are outside this count. Unknown labels use
 the kernel's `rx_noroute` counter. Turning counting off freezes existing
 values. Replacing or deleting a route, including replacement after device
 removal, resets them.
+
+On kernels that publish the label table and its size under a sequence
+counter, readers use RCU. Older kernels use the routing lock. A dump can
+span several reads and reflect route updates between rows.
 
 ## RFC coverage
 

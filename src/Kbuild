@@ -7,6 +7,11 @@ ifneq ($(shell grep -w nh_dev_tracker $(src)/internal.h),)
 CFLAGS_af_mpls.o += -DMPLS_HAVE_NH_TRACKER=1
 endif
 
+# The table and its size must be sampled under the writer's sequence counter.
+ifneq ($(shell grep -w platform_label_seq $(src)/af_mpls.c),)
+CFLAGS_mpls_stats.o += -DMPLS_HAVE_LABEL_SEQ=1
+endif
+
 # Some kernels keep the peer cache private when IPv6 is built in.
 ifeq ($(shell grep -cwE 'inet_getpeer|inet_peer_xrlim_allow' $(objtree)/Module.symvers),2)
 CFLAGS_mpls_error.o += -DMPLS_HAVE_INETPEER=1
