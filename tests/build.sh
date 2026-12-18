@@ -8,6 +8,8 @@ if [ "$#" -gt 0 ]; then
 	for file in mpls_forward.c mpls_policy.c mpls_error.c; do
 		cmp "$1/net/mpls/$file" "$src/$file"
 	done
+	base=$(awk 'NR == 1 {print $3}' "$src/../tests/shared.sha256")
+	git -C "$1" diff --exit-code "$base" -- net/mpls/af_mpls.c net/mpls/internal.h
 fi
 
 tmp=$(mktemp -d)

@@ -27,8 +27,8 @@ modinfo -k "$k" -n mpls_router
 modinfo -k "$k" -F version mpls_router
 ```
 
-Check that DKMS reports
-`installed` for the target kernel, the module path contains `updates/dkms/`
+Check that DKMS reports `installed` for the target kernel, the module path
+contains `updates/dkms/`
 and the version is `0.3.0`. Secure Boot requires a trusted DKMS signing key.
 The package replaces `mpls-router-dkms` 0.1.0. If you registered that version
 manually, remove the old registration with
@@ -88,8 +88,8 @@ Mode 2 sends directly through MPLS, bypassing the generating router's IP
 OUTPUT chain. IPv6 needs a routable source beyond the local link. The kernel
 ICMP budget applies per namespace. Time Exceeded also uses peer rate limits
 when the kernel exports `icmp_ratelimit_skb` or both `inet_getpeer` and
-`inet_peer_xrlim_allow`. A zero
-peer interval skips the peer lookup. IPv4 Fragmentation Needed and IPv6
+`inet_peer_xrlim_allow`. A zero peer interval skips the peer lookup.
+IPv4 Fragmentation Needed and IPv6
 Packet Too Big bypass the peer limit and still use the namespace budget.
 
 ## Forwarding and multipath
@@ -222,8 +222,8 @@ validation, BFD and pseudowire control require separate implementations.
 The [Packages workflow](.github/workflows/packages.yml) checks the shared
 sources and ABI guard, builds the Debian package, compiles the packaged
 module with DKMS against Debian 13 amd64 headers and verifies the module
-version. Branch pushes,
-pull requests and manual runs only upload Actions artifacts. The namespace
+version. Branch pushes, pull requests and manual runs only upload Actions
+artifacts. The namespace
 tests below require a host running the replacement module.
 
 Only pushing a **new** version tag publishes the tested `.deb` and its
@@ -282,20 +282,24 @@ equal and unequal weights.
 
 The x86-64 QEMU test matrix covers Debian `6.12.107+deb13-amd64` and
 `6.12.121+deb13-amd64`, upstream 6.12.0, 6.12.122, 6.18.0, 6.18.67,
-6.18.68, 7.4-rc7 and two post-rc7 snapshots. It includes basic, extended
-and disabled module versioning, with separate AWGE tunnel tests on Debian.
+6.18.68, 7.4-rc7, two post-rc7 snapshots and the Linux fork. It includes
+basic, extended and disabled module versioning, with separate AWGE tunnel
+tests on Debian.
 Other kernels and vendor builds need their own verification.
 
 ### Keeping the Linux and DKMS sources aligned
 
-The Linux fork's `net/mpls/` is the source for `mpls_forward.c`,
-`mpls_policy.c` and `mpls_error.c`. Copy all three unchanged from the
-same revision. Record that revision and its file hashes in
-[`tests/shared.sha256`](tests/shared.sha256). Run `sh tests/build.sh ../linux`
-to compare both checkouts byte for byte. CI checks the pinned hashes offline.
+Maintain the router in the Linux fork's `net/mpls/`. With both checkouts
+clean, run `sh scripts/sync-linux.sh ../linux` here. The Linux checkout
+must contain the previous revision recorded in
+[`tests/shared.sha256`](tests/shared.sha256) and the new revision at HEAD.
+The script copies `mpls_forward.c`, `mpls_policy.c` and `mpls_error.c`
+unchanged. It uses a three-way merge for `af_mpls.c` and `internal.h`,
+stopping before writing any source on conflicts. Review the diff and
+retest the target kernels before committing. Use `sh tests/build.sh ../linux`
+to check for pending Linux changes. CI verifies the pinned hashes offline.
 
-Review `af_mpls.c` and `internal.h` against the same revision on every
-sync. DKMS retains its deployed TC identity map and payload-aware ECMP
+DKMS retains its deployed TC identity map and payload-aware ECMP
 default. It also adapts the exported statistics signature, nexthop tracking
 and namespace locking to the target kernel. Keep version and feature
 adaptations in `Kbuild` and `compat.[ch]` where possible. If the kernel
