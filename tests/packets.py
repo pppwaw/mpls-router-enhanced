@@ -608,16 +608,10 @@ assert receive(b, (MPLS, IP, IP6), 0.2) is None
 print("Invalid, unknown and recursive ICMP inputs were suppressed")
 
 # A peer that has exhausted its TTL error budget still needs PMTU feedback.
-symvers = Path("/lib/modules") / os.uname().release / "build/Module.symvers"
-peer_limit = None
-if symvers.is_file():
-    with symvers.open() as exports:
-        symbols = {row.split()[1] for row in exports if row.strip()}
-    peer_limit = ("icmp_ratelimit_skb" in symbols or
-                  {"inet_getpeer", "inet_peer_xrlim_allow"} <= symbols)
-
-for filename, proto, make_ip in (("ipv4/icmp_ratelimit", IP, ipv4),
-                                 ("ipv6/icmp/ratelimit", IP6, ipv6)):
+for filename, proto, make_ip, other, gateway in (
+        ("ipv4/icmp_ratelimit", IP, ipv4, "198.51.100.68", "10.0.1.1"),
+        ("ipv6/icmp/ratelimit", IP6, ipv6, "2001:db8:4::68", "2001:db8:1::1")):
+    ip_cmd("route", "add", other, "via", gateway, "dev", "v1")
     limit = Path("/proc/sys/net") / filename
     limit.write_text("60000")
     for _ in range(12):
@@ -625,9 +619,10 @@ for filename, proto, make_ip in (("ipv4/icmp_ratelimit", IP, ipv4),
     count = 0
     while receive(a, proto, 0.2):
         count += 1
-    assert 0 < count <= 12, count
-    if peer_limit is not None:
-        assert (count < 12) == peer_limit, (count, peer_limit)
+    assert 0 < count < 12, count
+    error(expired, make_ip(src=other))
+    send(expired + make_ip())
+    assert receive(a, proto, 0.15) is None
     error(label(100, 5), make_ip(1400), 1392)
     limit.write_text("0")
     error(expired, make_ip())

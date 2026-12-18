@@ -56,6 +56,8 @@ jobs:
           modprobe --show-modversions "$build"/*/module/mpls_iptunnel.ko* | grep 'mplse_v1_' | sort > "$work/imports"
           test "$(wc -l < "$work/exports")" = 6
           cmp "$work/exports" "$work/imports"
+          # Also compile the path for kernels with private ICMP and peer helpers.
+          make -C "$work/usr/src/mpls-router-enhanced-$upstream" KERNELDIR="$1" mpls_exports=
           cd out
           sha256sum "$file" > "$file.sha256"
 

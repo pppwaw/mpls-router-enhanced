@@ -2552,8 +2552,7 @@ static __net_init int mpls_net_init(struct net *net)
 	struct ctl_table *table;
 	int i;
 
-	mutex_init(&mpls_platform(net)->platform_mutex);
-	seqcount_mutex_init(&mpls_platform(net)->platform_label_seq, &mpls_platform(net)->platform_mutex);
+	mpls_platform_init(net);
 
 	net->mpls.platform_labels = 0;
 	net->mpls.platform_label = NULL;
@@ -2628,6 +2627,7 @@ static __net_exit void mpls_net_exit(struct net *net)
 	mutex_unlock(&mpls_platform(net)->platform_mutex);
 
 	kvfree(platform_label);
+	mpls_platform_exit(net);
 }
 
 static struct pernet_operations mpls_net_ops = {

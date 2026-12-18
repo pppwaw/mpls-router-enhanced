@@ -20,19 +20,26 @@ ifeq ($(shell grep -w SKB_DROP_REASON_IP_TUNNEL_ECN $(srctree)/include/net/dropr
 CFLAGS_mpls_forward.o += -DSKB_DROP_REASON_IP_TUNNEL_ECN=SKB_DROP_REASON_IP_INHDR
 endif
 
-ifneq ($(shell grep -w icmp_ratelimit_skb $(objtree)/Module.symvers),)
+mpls_exports := $(shell awk '$$2 ~ /^(icmp_|inet_)/ { print $$2 }' $(objtree)/Module.symvers)
+ifneq ($(filter icmp_ratelimit_skb,$(mpls_exports)),)
 ccflags-y += -DMPLS_HAVE_ICMP_RATELIMIT_SKB
 else
 mpls_router-y += compat.o
-ifeq ($(shell grep -cwE 'icmp_global_allow|icmp_global_consume' $(objtree)/Module.symvers),2)
-CFLAGS_compat.o += -DMPLS_HAVE_ICMP_GLOBAL
+ifneq ($(filter icmp_global_allow,$(mpls_exports)),)
+CFLAGS_compat.o += -DMPLS_HAVE_ICMP_GLOBAL_ALLOW
+endif
+ifneq ($(filter icmp_global_consume,$(mpls_exports)),)
+CFLAGS_compat.o += -DMPLS_HAVE_ICMP_GLOBAL_CONSUME
 endif
 
-ifeq ($(shell grep -cwE 'inet_getpeer|inet_peer_xrlim_allow' $(objtree)/Module.symvers),2)
-CFLAGS_compat.o += -DMPLS_HAVE_INETPEER
+# The old API hands out a reference, so it also needs an exported put.
+mpls_peer_api := inet_getpeer inet_peer_xrlim_allow
 ifneq ($(shell grep -w 'int create' $(srctree)/include/net/inetpeer.h),)
+mpls_peer_api += inet_putpeer
 CFLAGS_compat.o += -DMPLS_INETPEER_CREATE
 endif
+ifneq ($(filter-out $(mpls_exports),$(mpls_peer_api)),)
+ccflags-y += -DMPLS_LOCAL_PEERS
 endif
 endif
 

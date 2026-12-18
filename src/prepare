@@ -47,17 +47,21 @@ require "$tree/include/net/route.h" dst_rtable
 
 # Old kernels export the same ICMP names with a host-wide budget.
 if ! grep -qw icmp_ratelimit_skb "$symbols"; then
-	if [ "$(grep -cwE 'icmp_global_allow|icmp_global_consume' "$symbols")" = 2 ]; then
-		net_arg='[[:space:]]*(const[[:space:]]+)?struct[[:space:]]+net[[:space:]]*\*'
-		for fn in icmp_global_allow icmp_global_consume; do
+	net_arg='[[:space:]]*(const[[:space:]]+)?struct[[:space:]]+net[[:space:]]*\*'
+	for fn in icmp_global_allow icmp_global_consume; do
+		if grep -qw "$fn" "$symbols"; then
 			grep -Eq "${fn}[[:space:]]*\($net_arg" "$tree/include/net/ip.h" ||
 				skip "need per-netns $fn"
-		done
-	else
-		for field in icmp_global_credit icmp_global_stamp sysctl_icmp_msgs_per_sec sysctl_icmp_msgs_burst; do
-			require "$tree/include/net/netns/ipv4.h" "$field"
-		done
-	fi
+		else
+			ipv4=$tree/include/net/netns/ipv4.h
+			require "$ipv4" icmp_global_credit
+			if [ "$fn" = icmp_global_allow ]; then
+				require "$ipv4" icmp_global_stamp
+				require "$ipv4" sysctl_icmp_msgs_per_sec
+				require "$ipv4" sysctl_icmp_msgs_burst
+			fi
+		fi
+	done
 fi
 
 if ! grep -qx 'CONFIG_MODVERSIONS=y' "$config"; then

@@ -2,6 +2,9 @@
 #ifndef MPLS_COMPAT_H
 #define MPLS_COMPAT_H
 
+#include <linux/random.h>
+#include <linux/siphash.h>
+#include <linux/slab.h>
 #include <linux/version.h>
 #include <net/netns/generic.h>
 
@@ -13,6 +16,11 @@ MODULE_VERSION("0.3.0");
 struct mpls_platform {
 	struct mutex platform_mutex;
 	seqcount_mutex_t platform_label_seq;
+#ifdef MPLS_LOCAL_PEERS
+	spinlock_t peer_lock;
+	siphash_key_t peer_key;
+	struct mpls_peer_bucket *peers[64];
+#endif
 };
 
 extern unsigned int mpls_net_id;
@@ -20,6 +28,29 @@ extern unsigned int mpls_net_id;
 static inline struct mpls_platform *mpls_platform(const struct net *net)
 {
 	return net_generic(net, mpls_net_id);
+}
+
+static inline void mpls_platform_init(struct net *net)
+{
+	struct mpls_platform *p = mpls_platform(net);
+
+	mutex_init(&p->platform_mutex);
+	seqcount_mutex_init(&p->platform_label_seq, &p->platform_mutex);
+#ifdef MPLS_LOCAL_PEERS
+	spin_lock_init(&p->peer_lock);
+	get_random_bytes(&p->peer_key, sizeof(p->peer_key));
+#endif
+}
+
+static inline void mpls_platform_exit(struct net *net)
+{
+#ifdef MPLS_LOCAL_PEERS
+	struct mpls_platform *p = mpls_platform(net);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(p->peers); i++)
+		kfree(p->peers[i]);
+#endif
 }
 
 #ifdef MPLS_NO_DEV_NET_RCU

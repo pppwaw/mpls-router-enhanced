@@ -77,6 +77,15 @@ reject 77 "$src/prepare" "$k" "$tmp"
 sed -i 's/(void)/(struct net *net)/' "$net/ip.h"
 "$src/prepare" "$k" "$tmp"
 
+# A vendor may export just one half of the per-netns budget.
+echo icmp_global_credit >"$net/netns/ipv4.h"
+sed -i.bak '/icmp_global_consume/d' "$kernel"
+"$src/prepare" "$k" "$tmp"
+mv "$kernel.bak" "$kernel"
+sed -i.bak '/icmp_global_allow/d' "$kernel"
+reject 77 "$src/prepare" "$k" "$tmp"
+mv "$kernel.bak" "$kernel"
+
 exports() {
 	awk -f "$src/check-exports.awk" "$kernel" "$module"
 }
