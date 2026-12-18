@@ -297,7 +297,7 @@ static bool mpls_quote(struct sk_buff *reply, struct sk_buff *skb, bool v6,
 		return false;
 	quoted = ext ? max_t(unsigned int, ICMP_EXT_ORIG_DGRAM_MIN_LEN,
 			     round_up(len, unit)) : len;
-	skb_reset_transport_header(reply);
+	skb_set_transport_header(reply, reply->len);
 	icmp = skb_put_zero(reply, sizeof(*icmp));
 	data = skb_put_zero(reply, quoted);
 	if (skb_copy_bits(skb, 0, data, len))

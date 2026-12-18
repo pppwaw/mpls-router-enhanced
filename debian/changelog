@@ -5,6 +5,7 @@ mpls-router-enhanced (0.3.0-1) unstable; urgency=medium
   * Use private exports to reject mixed native and enhanced modules.
     Keep the distribution's MPLS GSO support and existing DKMS defaults.
   * Set entropy label TTL to zero on IPv4 and IPv6 encapsulation.
+  * Account IPv4 and IPv6 replies under the transmitted ICMP types.
   * Prefer exported ICMP helpers. Share the kernel's per-namespace
     budget and limit replies by source even when peer access is private.
   * Check kernel features instead of a release list. Exercise the pair
