@@ -1,3 +1,14 @@
+mpls-router-enhanced (0.3.0-1) unstable; urgency=medium
+
+  * Bundle the router sources and build against matching kernel headers.
+    Drop the kernel source tarball and patch step.
+  * Share forwarding, policy and ICMP processing with the Linux fork.
+    Keep the existing DKMS defaults and the native IP tunnel module.
+  * Check the full router export set including symbol namespaces.
+  * Add experimental support for Linux 7.4-rc7.
+
+ -- pppwaw <pppwaw@users.noreply.github.com>  Fri, 18 Dec 2026 15:19:00 +0800
+
 mpls-router-enhanced (0.2.1-1) unstable; urgency=medium
 
   * Cache live multipath weights and allocate label counters on first use.

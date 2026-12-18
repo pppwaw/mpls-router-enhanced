@@ -4,3 +4,11 @@
 /debian/debhelper-build-stamp
 /debian/files
 /debian/mpls-router-enhanced-dkms/
+/src/*.ko
+/src/*.mod
+/src/*.mod.c
+/src/*.o
+/src/.*.cmd
+/src/.*.d
+/src/Module.symvers
+/src/modules.order

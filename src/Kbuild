@@ -1,18 +1,40 @@
 # SPDX-License-Identifier: GPL-2.0-only
 obj-m := mpls_router.o
-mpls_router-y := af_mpls.o mpls_error.o mpls_policy.o mpls_stats.o
+mpls_router-y := af_mpls.o mpls_forward.o mpls_policy.o mpls_error.o
 
-# Stable backports differ in who holds the nexthop's device reference.
-ifneq ($(shell grep -w nh_dev_tracker $(src)/internal.h),)
-CFLAGS_af_mpls.o += -DMPLS_HAVE_NH_TRACKER=1
+# Stable series can acquire these changes independently of their base version.
+ifneq ($(shell grep -w platform_mutex $(srctree)/include/net/netns/mpls.h),)
+ccflags-y += -DMPLS_HAVE_PLATFORM_MUTEX
 endif
 
-# The table and its size must be sampled under the writer's sequence counter.
-ifneq ($(shell grep -w platform_label_seq $(src)/af_mpls.c),)
-CFLAGS_mpls_stats.o += -DMPLS_HAVE_LABEL_SEQ=1
+ifeq ($(shell grep -w dev_net_rcu $(srctree)/include/linux/netdevice.h),)
+ccflags-y += -DMPLS_NO_DEV_NET_RCU
+endif
+ifeq ($(shell grep -w dst_dev_rcu $(srctree)/include/net/dst.h),)
+CFLAGS_mpls_error.o += -DMPLS_NO_DST_DEV_RCU
+endif
+ifeq ($(shell grep -w skb_dst_dev_rcu $(srctree)/include/net/dst.h),)
+CFLAGS_mpls_error.o += -DMPLS_NO_SKB_DST_DEV_RCU
+endif
+ifeq ($(shell grep -w SKB_DROP_REASON_NO_TX_TARGET $(srctree)/include/net/dropreason-core.h),)
+CFLAGS_mpls_forward.o += -DSKB_DROP_REASON_NO_TX_TARGET=SKB_DROP_REASON_IP_OUTNOROUTES
+endif
+ifeq ($(shell grep -w SKB_DROP_REASON_IP_TUNNEL_ECN $(srctree)/include/net/dropreason-core.h),)
+CFLAGS_mpls_forward.o += -DSKB_DROP_REASON_IP_TUNNEL_ECN=SKB_DROP_REASON_IP_INHDR
 endif
 
-# Some kernels keep the peer cache private when IPv6 is built in.
+ifneq ($(shell grep -w icmp_ratelimit_skb $(objtree)/Module.symvers),)
+ccflags-y += -DMPLS_HAVE_ICMP_RATELIMIT_SKB
+else
+mpls_router-y += compat.o
+ifeq ($(shell grep -cwE 'icmp_global_allow|icmp_global_consume' $(objtree)/Module.symvers),2)
+CFLAGS_compat.o += -DMPLS_HAVE_ICMP_GLOBAL
+endif
+
 ifeq ($(shell grep -cwE 'inet_getpeer|inet_peer_xrlim_allow' $(objtree)/Module.symvers),2)
-CFLAGS_mpls_error.o += -DMPLS_HAVE_INETPEER=1
+CFLAGS_compat.o += -DMPLS_HAVE_INETPEER
+ifneq ($(shell grep -w 'int create' $(srctree)/include/net/inetpeer.h),)
+CFLAGS_compat.o += -DMPLS_INETPEER_CREATE
+endif
+endif
 endif

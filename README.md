@@ -1,34 +1,35 @@
 # mpls-router-enhanced
 
-A DKMS replacement for `mpls_router.ko` on Linux 6.12 and 6.18. It adds
+A DKMS replacement for `mpls_router.ko` on Linux 6.12 and 6.18, with
+experimental support for 7.4.0-rc7 and its development snapshots. It adds
 dual-stack ICMP errors, MPLS-aware path MTU feedback, weighted multipath,
 traffic class policies and per-label counters. The distribution kernel,
 `mpls_iptunnel`, MPLS netlink routes and tunnel drivers stay in place.
-Only the router module is compiled locally.
+DKMS compiles the bundled router sources locally for each kernel.
 
 ## Install and verify
 
-The target kernel needs `CONFIG_MPLS_ROUTING=m`, `CONFIG_IPV6=y`, matching
-headers and matching kernel source. A built-in MPLS router cannot be replaced
-by DKMS. Download the matching `.deb` and `.sha256` files from
+The target kernel needs `CONFIG_MPLS_ROUTING=m`, `CONFIG_IPV6=y` and matching
+build headers including `Module.symvers`. A built-in MPLS router cannot be
+replaced by DKMS. Obtain a matched `.deb` and `.sha256` pair from
 [GitHub Releases](https://github.com/pppwaw/mpls-router-enhanced/releases)
 or the [Packages run](https://github.com/pppwaw/mpls-router-enhanced/actions/workflows/packages.yml)
 for your branch.
 On Debian 13 with Linux 6.12, run these commands from the package directory.
 
 ```sh
-sha256sum -c mpls-router-enhanced-dkms_0.2.1-1_all.deb.sha256
+sha256sum -c mpls-router-enhanced-dkms_0.3.0-1_all.deb.sha256
 k=$(uname -r)
 grep -E '^CONFIG_(MPLS_ROUTING|IPV6)=' "/boot/config-$k"
-sudo apt install "linux-headers-$k" linux-source-6.12 ./mpls-router-enhanced-dkms_0.2.1-1_all.deb
+sudo apt install "linux-headers-$k" ./mpls-router-enhanced-dkms_0.3.0-1_all.deb
 dkms status -m mpls-router-enhanced
 modinfo -k "$k" -n mpls_router
 modinfo -k "$k" -F version mpls_router
 ```
 
-For 6.18, use the corresponding 6.18 source. Check that DKMS reports
+Check that DKMS reports
 `installed` for the target kernel, the module path contains `updates/dkms/`
-and the version is `0.2.1`. Secure Boot requires a trusted DKMS signing key.
+and the version is `0.3.0`. Secure Boot requires a trusted DKMS signing key.
 The package replaces `mpls-router-dkms` 0.1.0. If you registered that version
 manually, remove the old registration with
 `sudo dkms remove -m mpls-router -v 0.1.0 --all` before installing.
@@ -86,7 +87,8 @@ Both modes require a usable source address and never fall back to each other.
 Mode 2 sends directly through MPLS, bypassing the generating router's IP
 OUTPUT chain. IPv6 needs a routable source beyond the local link. The kernel
 ICMP budget applies per namespace. Time Exceeded also uses peer rate limits
-when the kernel exports `inet_getpeer` and `inet_peer_xrlim_allow`. A zero
+when the kernel exports `icmp_ratelimit_skb` or both `inet_getpeer` and
+`inet_peer_xrlim_allow`. A zero
 peer interval skips the peer lookup. IPv4 Fragmentation Needed and IPv6
 Packet Too Big bypass the peer limit and still use the namespace budget.
 
@@ -175,16 +177,17 @@ the kernel's `rx_noroute` counter. Turning counting off freezes existing
 values. Replacing or deleting a route, including replacement after device
 removal, resets them.
 
-On kernels that publish the label table and its size under a sequence
-counter, readers use RCU. Older kernels use the routing lock. A dump can
-span several reads and reflect route updates between rows.
+Readers use RCU and a sequence counter to read the label table and its size
+together. On older kernels the module supplies the per-namespace sequence
+counter and writer lock. A dump can span several reads and reflect route
+updates between rows.
 
 The `skb:kfree_skb` tracepoint reports forwarding failures. Filter by
 `mpls_forward` in the `mpls_router` module to distinguish a short header
 (`PKT_TOO_SMALL`), an invalid protocol or entropy pair (`INVALID_PROTO`),
-and a congestion mark on Not-ECT traffic (`IP_TUNNEL_ECN`). On the tested
-6.12 and 6.18 kernels TTL expiry uses `IP_INHDR`. Use `ttl_expired` for the
-specific label count.
+and a congestion mark on Not-ECT traffic (`IP_TUNNEL_ECN`, or `IP_INHDR`
+on early 6.12). TTL expiry uses `IP_TTL_EXCEEDED` on 7.4-rc7 and `IP_INHDR`
+on 6.12 and 6.18. Use `ttl_expired` for the specific label count.
 
 ## RFC coverage
 
@@ -216,16 +219,17 @@ validation, BFD and pseudowire control require separate implementations.
 
 ## Build and test
 
-The [Packages workflow](.github/workflows/packages.yml) builds the Debian
-package, compiles the packaged module with DKMS against Debian 13 amd64
-headers and matching source, and verifies the module version. Branch pushes,
+The [Packages workflow](.github/workflows/packages.yml) checks the shared
+sources and ABI guard, builds the Debian package, compiles the packaged
+module with DKMS against Debian 13 amd64 headers and verifies the module
+version. Branch pushes,
 pull requests and manual runs only upload Actions artifacts. The namespace
 tests below require a host running the replacement module.
 
 Only pushing a **new** version tag publishes the tested `.deb` and its
 `.sha256` file to GitHub Releases. The tag must match the upstream or full
-Debian version in `debian/changelog`. For example, `0.2.1-1` accepts
-`v0.2.1` or `v0.2.1-1`. Use a new Debian revision for packaging changes.
+Debian version in `debian/changelog`. For example, `0.3.0-1` accepts
+`v0.3.0` or `v0.3.0-1`. Use a new Debian revision for packaging changes.
 Existing releases are left intact.
 
 From this source directory, build the Debian package with the following
@@ -233,25 +237,28 @@ commands.
 
 ```sh
 sudo apt install build-essential debhelper dh-dkms
+sh tests/build.sh
 dpkg-buildpackage -b -us -uc
 ```
 
-[DKMS](https://manpages.debian.org/trixie/dkms/dkms.8.en.html) reads
-`net/mpls/af_mpls.c` and `internal.h` from the target kernel's source or
-build tree, or a matching `/usr/src/linux-source-6.12.tar.xz` or
-`/usr/src/linux-source-6.18.tar.xz`. The build runs offline. It checks the
-kernel release, applies `src/router.patch` with zero fuzz, and compares
-exported symbols, export types and CRCs with the kernel's `Module.symvers`.
-Use the same distribution revision. These checks cannot detect all vendor
-changes.
+[DKMS](https://manpages.debian.org/trixie/dkms/dkms.8.en.html) builds
+offline from `src/`. No kernel source tarball or patch step is needed.
+Use the exact target kernel build headers. The build checks the kernel
+release and configuration, then compares the complete router export set,
+export types, namespaces and symbol CRCs against `Module.symvers`. Missing
+or mismatched exports stop the build. With `CONFIG_MODVERSIONS=n` there
+are no CRCs to check. Even matching
+[symbol versions](https://docs.kernel.org/kbuild/modules.html#module-versioning)
+cannot detect every change to private data or behavior. Never copy a
+prebuilt router across kernels or overwrite the distribution module by hand.
 
 Verify `dkms status` for each kernel after updates. Unsupported kernels,
-configurations and missing or mismatched sources can leave a kernel without
-the replacement. After correcting the source or headers, retry with
-`sudo dkms install -m mpls-router-enhanced -v 0.2.1 -k "$k"`.
-For manual registration with a complete source tree, use
+configurations and missing or mismatched headers can leave a kernel without
+the replacement. After correcting the headers, retry with
+`sudo dkms install -m mpls-router-enhanced -v 0.3.0 -k "$k"`.
+For manual registration from this checkout, use
 `sudo dkms install ./src -k "$(uname -r)"` and later
-`sudo dkms remove -m mpls-router-enhanced -v 0.2.1 --all`.
+`sudo dkms remove -m mpls-router-enhanced -v 0.3.0 --all`.
 Use one installation method per machine.
 
 On a test host running the replacement, enable support for network
@@ -273,11 +280,29 @@ With IP multipath enabled they compare 336 MPLS path choices against
 `ip route get` across two seeds, both IP families, TCP and UDP, and
 equal and unequal weights.
 
-The packaged 0.2.1 module was tested in x86-64 QEMU on Debian
-`6.12.107+deb13-amd64` and `6.12.121+deb13-amd64`, and on upstream
-`6.18.67` with KASAN, UBSAN and lock debugging. The two Debian kernels
-also passed a separate AWGE tunnel test. Other kernels and vendor builds
-need their own verification.
+The x86-64 QEMU test matrix covers Debian `6.12.107+deb13-amd64` and
+`6.12.121+deb13-amd64`, upstream 6.12.0, 6.12.122, 6.18.0, 6.18.67,
+6.18.68, 7.4-rc7 and two post-rc7 snapshots. It includes basic, extended
+and disabled module versioning, with separate AWGE tunnel tests on Debian.
+Other kernels and vendor builds need their own verification.
+
+### Keeping the Linux and DKMS sources aligned
+
+The Linux fork's `net/mpls/` is the source for `mpls_forward.c`,
+`mpls_policy.c` and `mpls_error.c`. Copy all three unchanged from the
+same revision. Record that revision and its file hashes in
+[`tests/shared.sha256`](tests/shared.sha256). Run `sh tests/build.sh ../linux`
+to compare both checkouts byte for byte. CI checks the pinned hashes offline.
+
+Review `af_mpls.c` and `internal.h` against the same revision on every
+sync. DKMS retains its deployed TC identity map and payload-aware ECMP
+default. It also adapts the exported statistics signature, nexthop tracking
+and namespace locking to the target kernel. Keep version and feature
+adaptations in `Kbuild` and `compat.[ch]` where possible. If the kernel
+keeps its ICMP budget helpers private, the fallback shares the kernel's
+per-namespace credit and timestamp. Review changes in `net/ipv4/icmp.c`
+as well as `net/mpls/`. Distribution fixes to bundled C files must be
+carried over explicitly.
 
 ## Related work
 

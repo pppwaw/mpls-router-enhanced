@@ -8,11 +8,13 @@ Rules-Requires-Root: no
 
 Package: mpls-router-enhanced-dkms
 Architecture: all
-Depends: ${misc:Depends}, linux-source-6.12 | linux-source-6.18, patch, xz-utils
+Depends: ${misc:Depends}
 Conflicts: mpls-router-dkms
 Replaces: mpls-router-dkms
-Description: enhanced MPLS forwarding for Linux 6.12 and 6.18
- Rebuilds the distribution's mpls_router module with dual-stack ICMP
+Description: enhanced MPLS router for Linux
+ Builds a replacement mpls_router from bundled sources and matching
+ kernel headers. It supports Linux 6.12 and 6.18, with experimental
+ support for 7.4-rc7. The module adds dual-stack ICMP
  errors, label stack reporting, path MTU feedback, weighted multipath,
  configurable traffic class handling and per-label statistics.
  ICMP generation is opt-in per MPLS input interface.

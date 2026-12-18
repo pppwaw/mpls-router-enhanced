@@ -5,14 +5,13 @@
 #include <net/addrconf.h>
 #include <net/gso.h>
 #include <net/icmp.h>
-#include <net/inetpeer.h>
 #include <net/ip.h>
 #include <net/ip6_checksum.h>
 #include <net/ip6_route.h>
 #include <net/l3mdev.h>
 #include <net/ndisc.h>
 
-#include "forward.h"
+#include "internal.h"
 
 static int mpls_pull_stack(struct sk_buff *skb, struct mpls_shim_hdr *stack)
 {
@@ -72,7 +71,7 @@ static bool mpls_ipv4_valid(struct sk_buff *skb)
 static bool mpls_icmp4_allowed(struct sk_buff *skb)
 {
 	struct net_device *dev = skb->dev;
-	struct net *net = dev_net(dev);
+	struct net *net = dev_net_rcu(dev);
 	const struct iphdr *ip = ip_hdr(skb);
 	u8 type;
 
@@ -172,40 +171,12 @@ static bool mpls_fragment(struct sk_buff *skb, const struct mpls_path *path,
 		}
 		memcpy(skb_push(frag, inner), stack + path->pop_bytes / MPLS_HLEN, inner);
 		skb_reset_network_header(frag);
-		reason = mpls_xmit(frag, path);
+		reason = mpls_forward_xmit(frag, path);
 		if (reason) {
 			kfree_skb_reason(frag, reason);
 			return false;
 		}
 	}
-	return true;
-}
-
-static bool mpls_rate_allow(struct sk_buff *skb, bool v6, bool too_big)
-{
-	struct net *net = dev_net(skb->dev);
-
-	if (!icmp_global_allow(net))
-		return false;
-#ifdef MPLS_HAVE_INETPEER
-	if (!too_big) {
-		struct inet_peer *peer;
-		int delay = v6 ? READ_ONCE(net->ipv6.sysctl.icmpv6_time) :
-				 READ_ONCE(net->ipv4.sysctl_icmp_ratelimit);
-
-		if (!delay)
-			goto consume;
-		if (v6)
-			peer = inet_getpeer_v6(net->ipv6.peers, &ipv6_hdr(skb)->saddr);
-		else
-			peer = inet_getpeer_v4(net->ipv4.peers, ip_hdr(skb)->saddr,
-					       l3mdev_master_ifindex_rcu(skb->dev));
-		if (!inet_peer_xrlim_allow(peer, delay))
-			return false;
-	}
-consume:
-#endif
-	icmp_global_consume(net);
 	return true;
 }
 
@@ -215,7 +186,7 @@ static bool mpls_reply4(struct sk_buff *reply, struct sk_buff *skb,
 			bool via_lsp, bool too_big)
 {
 	struct net_device *dev = skb->dev;
-	struct net *net = dev_net(dev);
+	struct net *net = dev_net_rcu(dev);
 	struct iphdr *ip = skb_put_zero(reply, sizeof(*ip));
 
 	ip->version = 4;
@@ -249,11 +220,12 @@ static bool mpls_reply4(struct sk_buff *reply, struct sk_buff *skb,
 	return ip->saddr && !ipv4_is_loopback(ip->saddr);
 }
 
+#if IS_ENABLED(CONFIG_IPV6)
 static bool mpls_reply6(struct sk_buff *reply, struct sk_buff *skb,
 			bool via_lsp, bool too_big)
 {
 	struct net_device *dev = skb->dev;
-	struct net *net = dev_net(dev);
+	struct net *net = dev_net_rcu(dev);
 	struct ipv6hdr *ip = skb_put_zero(reply, sizeof(*ip));
 	bool scoped;
 
@@ -287,6 +259,7 @@ static bool mpls_reply6(struct sk_buff *reply, struct sk_buff *skb,
 	return !ipv6_addr_any(&ip->saddr) && !ipv6_addr_loopback(&ip->saddr) &&
 	       (scoped || !(ipv6_addr_type(&ip->saddr) & IPV6_ADDR_LINKLOCAL));
 }
+#endif
 
 static void mpls_add_extension(struct sk_buff *reply,
 			       const struct mpls_shim_hdr *stack, int bytes)
@@ -294,10 +267,10 @@ static void mpls_add_extension(struct sk_buff *reply,
 	struct icmp_ext_hdr *ext = skb_put_zero(reply, sizeof(*ext));
 	struct icmp_extobj_hdr *obj = skb_put(reply, sizeof(*obj));
 
-	ext->version = 2;
+	ext->version = ICMP_EXT_VERSION_2;
 	obj->length = htons(sizeof(*obj) + bytes);
-	obj->class_num = 1;
-	obj->class_type = 1;
+	obj->class_num = ICMP_EXT_OBJ_CLASS_MPLS;
+	obj->class_type = ICMP_EXT_CTYPE_MPLS_STACK;
 	skb_put_data(reply, stack, bytes);
 	ext->checksum = ip_compute_csum(ext, sizeof(*ext) + sizeof(*obj) + bytes);
 }
@@ -316,13 +289,14 @@ static bool mpls_quote(struct sk_buff *reply, struct sk_buff *skb, bool v6,
 		return false;
 	room = limit - reply->len - sizeof(*icmp);
 	/* ICMPv6 Packet Too Big uses the entire length word for the MTU. */
-	if ((v6 && mtu) || room < 128 + ext)
+	if ((v6 && mtu) || room < ICMP_EXT_ORIG_DGRAM_MIN_LEN + ext)
 		ext = 0;
 	len = ext ? round_down(room - ext, unit) : room;
 	len = min(len, skb->len);
 	if (len < min_t(unsigned int, skb->len, v6 ? 48 : ip_hdrlen(skb) + 8))
 		return false;
-	quoted = ext ? max(128U, round_up(len, unit)) : len;
+	quoted = ext ? max_t(unsigned int, ICMP_EXT_ORIG_DGRAM_MIN_LEN,
+			     round_up(len, unit)) : len;
 	skb_reset_transport_header(reply);
 	icmp = skb_put_zero(reply, sizeof(*icmp));
 	data = skb_put_zero(reply, quoted);
@@ -336,7 +310,9 @@ static bool mpls_quote(struct sk_buff *reply, struct sk_buff *skb, bool v6,
 		struct ipv6hdr *ip = ipv6_hdr(reply);
 
 		icmp->type = mtu ? ICMPV6_PKT_TOOBIG : ICMPV6_TIME_EXCEED;
-		icmp->un.gateway = htonl(ext ? (quoted / 8) << 24 : mtu);
+		icmp->un.gateway = htonl(mtu);
+		if (ext)
+			icmp->un.reserved[0] = quoted / 8;
 		ip->payload_len = htons(len);
 		icmp->checksum = csum_ipv6_magic(&ip->saddr, &ip->daddr, len,
 						 IPPROTO_ICMPV6, csum_partial(icmp, len, 0));
@@ -359,37 +335,41 @@ static void mpls_send_error(struct sk_buff *skb, struct mpls_path *path,
 			    bool via_lsp, unsigned int mtu,
 			    struct mpls_shim_hdr *stack, int bytes)
 {
-	bool v6 = skb->protocol == htons(ETH_P_IPV6);
+	bool v6 = IS_ENABLED(CONFIG_IPV6) && skb->protocol == htons(ETH_P_IPV6);
 	int inner = bytes - path->pop_bytes;
 	unsigned int limit = v6 ? IPV6_MIN_MTU : 576;
 	unsigned int headroom = MAX_HEADER;
-	struct net *net = dev_net(skb->dev);
+	struct net *net = path->net;
 	struct net_device *out;
 	struct sk_buff *reply;
 
 	if (via_lsp) {
 		unsigned int labels = inner + path->nh->nh_labels * MPLS_HLEN;
-		unsigned int out_mtu;
 
-		if (!mpls_output_possible(path->dev))
+		if (!mpls_output_possible(path->nh->nh_dev))
 			return;
-		out_mtu = path->mtu;
-		if (out_mtu <= labels)
+		if (path->mtu <= labels)
 			return;
-		limit = min(limit, out_mtu - labels);
+		limit = min(limit, path->mtu - labels);
 		headroom += labels;
 	}
-	if (!mpls_rate_allow(skb, v6, mtu))
+	if (!icmp_ratelimit_skb(skb, !mtu))
 		return;
 	reply = alloc_skb(headroom + limit, GFP_ATOMIC);
 	if (!reply)
 		return;
 	skb_reserve(reply, headroom);
 	skb_reset_network_header(reply);
-	if (v6 ? !mpls_reply6(reply, skb, via_lsp, mtu) :
-		 !mpls_reply4(reply, skb, via_lsp, mtu))
-		goto drop;
-	out = via_lsp ? path->dev : skb_dst_dev_rcu(reply);
+	if (v6) {
+#if IS_ENABLED(CONFIG_IPV6)
+		if (!mpls_reply6(reply, skb, via_lsp, mtu))
+			goto drop;
+#endif
+	} else {
+		if (!mpls_reply4(reply, skb, via_lsp, mtu))
+			goto drop;
+	}
+	out = via_lsp ? path->nh->nh_dev : skb_dst_dev_rcu(reply);
 	if (!via_lsp) {
 		if (!out ||
 		    l3mdev_master_ifindex_rcu(out) != l3mdev_master_ifindex_rcu(skb->dev))
@@ -399,10 +379,12 @@ static void mpls_send_error(struct sk_buff *skb, struct mpls_path *path,
 	if (!mpls_quote(reply, skb, v6, mtu, limit, stack, bytes))
 		goto drop;
 	if (v6) {
-		struct inet6_dev *idev = __in6_dev_get(out);
+#if IS_ENABLED(CONFIG_IPV6)
+		struct inet6_dev *idev = in6_dev_rcu(out);
 
 		ICMP6MSGOUT_INC_STATS(net, idev, icmp6_hdr(reply)->icmp6_type);
 		ICMP6_INC_STATS(net, idev, ICMP6_MIB_OUTMSGS);
+#endif
 	} else {
 		ICMPMSGOUT_INC_STATS(net, icmp_hdr(reply)->type);
 		ICMP_INC_STATS(net, ICMP_MIB_OUTMSGS);
@@ -412,7 +394,7 @@ static void mpls_send_error(struct sk_buff *skb, struct mpls_path *path,
 		enum skb_drop_reason reason;
 		int i;
 
-		/* Only the transport stack gets a fresh TTL, never the RFC 4950 copy. */
+		/* Refresh transport TTLs but leave entropy labels alone. */
 		for (i = start; i < bytes / MPLS_HLEN; i++) {
 			struct mpls_entry_decoded dec = mpls_entry_decode(stack + i);
 
@@ -428,7 +410,7 @@ static void mpls_send_error(struct sk_buff *skb, struct mpls_path *path,
 		/* A new ICMP packet has not experienced the original congestion. */
 		if (path->ecn)
 			path->dec.tc &= ~1;
-		reason = mpls_xmit(reply, path);
+		reason = mpls_forward_xmit(reply, path);
 		if (reason)
 			kfree_skb_reason(reply, reason);
 	} else if (v6) {
@@ -484,13 +466,13 @@ bool mpls_exception(struct sk_buff *skb, struct mpls_path *path,
 
 	if (!mode)
 		return false;
-	/* Restore the received label stack for MPLS GSO and RFC 4950. */
+	/* Restore the received label stack for MPLS GSO. */
 	skb_push(skb, path->pop_bytes);
 	if (!skb_is_gso(skb))
 		return mpls_exception_one(skb, path, mode, mtu);
 
 	skb_reset_network_header(skb);
-	segs = __skb_gso_segment(skb, NETIF_F_SG, false);
+	segs = __skb_gso_segment(skb, NETIF_F_SG, false, 0);
 	if (IS_ERR_OR_NULL(segs))
 		return false;
 	/* Quote one wire packet or fragment every DF-clear IPv4 segment. */

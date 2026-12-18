@@ -8,7 +8,9 @@ dest := debian/$(DEB_SOURCE)-dkms/usr/src/$(DEB_SOURCE)-$(DEB_VERSION_UPSTREAM)
 
 override_dh_auto_install:
 	install -d $(dest)
-	install -m644 src/Kbuild src/Makefile src/forward.h src/mpls_*.c src/router.patch $(dest)/
+	install -m644 src/Kbuild src/Makefile src/check-exports.awk $(dest)/
+	install -m644 src/af_mpls.c src/internal.h src/compat.c src/compat.h $(dest)/
+	install -m644 src/mpls_forward.c src/mpls_error.c src/mpls_policy.c $(dest)/
 	install -m755 src/prepare $(dest)/
 
 override_dh_dkms:

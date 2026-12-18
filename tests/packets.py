@@ -596,7 +596,8 @@ peer_limit = None
 if symvers.is_file():
     with symvers.open() as exports:
         symbols = {row.split()[1] for row in exports if row.strip()}
-    peer_limit = {"inet_getpeer", "inet_peer_xrlim_allow"} <= symbols
+    peer_limit = ("icmp_ratelimit_skb" in symbols or
+                  {"inet_getpeer", "inet_peer_xrlim_allow"} <= symbols)
 
 for filename, proto, make_ip in (("ipv4/icmp_ratelimit", IP, ipv4),
                                  ("ipv6/icmp/ratelimit", IP6, ipv6)):
