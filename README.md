@@ -1,17 +1,17 @@
 # mpls-router-enhanced
 
-A DKMS replacement for `mpls_router.ko` on Linux 6.12 and 6.18, with
-experimental support for 7.4.0-rc7 and its development snapshots. It adds
-dual-stack ICMP errors, MPLS-aware path MTU feedback, weighted multipath,
-traffic class policies and per-label counters. The distribution kernel,
-`mpls_iptunnel`, MPLS netlink routes and tunnel drivers stay in place.
-DKMS compiles the bundled router sources locally for each kernel.
+DKMS builds `mpls_router.ko` and `mpls_iptunnel.ko` together for each target
+kernel. The package adds dual-stack ICMP errors, MPLS-aware path MTU
+feedback, weighted multipath, traffic class policies and per-label counters.
+It keeps the distribution kernel, `mpls_gso`, tunnel drivers and MPLS
+netlink interface. Debian 13 with Linux 6.12 is the starting point for
+testing. Support for 7.4-rc7 is experimental.
 
 ## Install and verify
 
-The target kernel needs `CONFIG_MPLS_ROUTING=m`, `CONFIG_IPV6=y` and matching
-build headers including `Module.symvers`. A built-in MPLS router cannot be
-replaced by DKMS. Obtain a matched `.deb` and `.sha256` pair from
+Both MPLS modules must be replaceable. Check for `CONFIG_MPLS_ROUTING=m`,
+`CONFIG_MPLS_IPTUNNEL=m`, `CONFIG_IPV6=y` and matching build headers with
+`Module.symvers`. Obtain a matched `.deb` and `.sha256` pair from
 [GitHub Releases](https://github.com/pppwaw/mpls-router-enhanced/releases)
 or the [Packages run](https://github.com/pppwaw/mpls-router-enhanced/actions/workflows/packages.yml)
 for your branch.
@@ -20,33 +20,39 @@ On Debian 13 with Linux 6.12, run these commands from the package directory.
 ```sh
 sha256sum -c mpls-router-enhanced-dkms_0.3.0-1_all.deb.sha256
 k=$(uname -r)
-grep -E '^CONFIG_(MPLS_ROUTING|IPV6)=' "/boot/config-$k"
+grep -E '^CONFIG_(MPLS_ROUTING|MPLS_IPTUNNEL|IPV6)=' "/boot/config-$k"
 sudo apt install "linux-headers-$k" ./mpls-router-enhanced-dkms_0.3.0-1_all.deb
 dkms status -m mpls-router-enhanced
-modinfo -k "$k" -n mpls_router
-modinfo -k "$k" -F version mpls_router
+for m in mpls_router mpls_iptunnel; do
+    modinfo -k "$k" -n "$m"
+    modinfo -k "$k" -F version "$m"
+done
 ```
 
-Check that DKMS reports `installed` for the target kernel, the module path
-contains `updates/dkms/`
-and the version is `0.3.0`. Secure Boot requires a trusted DKMS signing key.
+Check that DKMS reports `installed` for the target kernel. Both paths
+should contain `updates/dkms/` and both versions should be `0.3.0`.
+Secure Boot requires a trusted DKMS signing key.
 The package replaces `mpls-router-dkms` 0.1.0. If you registered that version
 manually, remove the old registration with
 `sudo dkms remove -m mpls-router -v 0.1.0 --all` before installing.
 
-**Schedule a reboot if the old router module is loaded.** Unloading it on a
-live router can remove label routes and interrupt forwarding. After boot,
-load the MPLS IP tunnel module if needed and verify the running version.
+**If either old module is loaded, reboot in a maintenance window.** Unloading
+the router on a live system can remove label routes and interrupt forwarding.
+After boot, load the pair and verify both running versions.
 
 ```sh
 sudo modprobe mpls_iptunnel
-cat /sys/module/mpls_router/version
+cat /sys/module/mpls_router/version /sys/module/mpls_iptunnel/version
 ```
 
+The native and enhanced modules cannot be mixed. Check third-party modules
+that depend on the original router exports before upgrading. If installation
+is interrupted, verify both module paths before rebooting.
+
 To roll back, remove any persistent enhanced sysctls and routes that require
-the extensions. Run `sudo apt remove mpls-router-enhanced-dkms`, confirm
-`modinfo -n mpls_router` points to the distribution module and reboot in a
-maintenance window.
+the extensions. Run `sudo apt remove mpls-router-enhanced-dkms`, confirm that
+`modinfo -n mpls_router` and `modinfo -n mpls_iptunnel` point to distribution
+modules and reboot in a maintenance window.
 
 ## Make transit hops visible
 
@@ -85,11 +91,13 @@ Enable errors only for trusted IP-over-MPLS traffic. Replies disclose labels
 and part of the original packet. Spoofed source addresses can cause reflection.
 Both modes require a usable source address and never fall back to each other.
 Mode 2 sends directly through MPLS, bypassing the generating router's IP
-OUTPUT chain. IPv6 needs a routable source beyond the local link. The kernel
-ICMP budget applies per namespace. Time Exceeded also uses peer rate limits
-when the kernel exports `icmp_ratelimit_skb` or both `inet_getpeer` and
-`inet_peer_xrlim_allow`. A zero peer interval skips the peer lookup.
-IPv4 Fragmentation Needed and IPv6
+OUTPUT chain. IPv6 needs a routable source beyond the local link. Both
+families share the kernel's ICMP budget in each network namespace.
+Time Exceeded also uses the kernel's peer limiter when available. If the
+kernel keeps peer access private, MPLS tracks sources separately from IP
+in a bounded cache per namespace. IPv4 keys include the ingress VRF.
+Each of 64 buckets can hold 16 entries, evicting the oldest entry when full.
+A zero peer interval skips that limit. IPv4 Fragmentation Needed and IPv6
 Packet Too Big bypass the peer limit and still use the namespace budget.
 
 ## Forwarding and multipath
@@ -178,9 +186,9 @@ values. Replacing or deleting a route, including replacement after device
 removal, resets them.
 
 Readers use RCU and a sequence counter to read the label table and its size
-together. On older kernels the module supplies the per-namespace sequence
-counter and writer lock. A dump can span several reads and reflect route
-updates between rows.
+together. DKMS supplies a per-namespace sequence counter and writer lock
+because stable kernels backport these independently. A dump can span several
+reads and reflect route updates between rows.
 
 The `skb:kfree_skb` tracepoint reports forwarding failures. Filter by
 `mpls_forward` in the `mpls_router` module to distinguish a short header
@@ -200,7 +208,7 @@ of full protocol conformance.
 | [RFC 3032 §§3.4–3.5](https://www.rfc-editor.org/rfc/rfc3032.html#section-3.4), [RFC 1191](https://www.rfc-editor.org/rfc/rfc1191.html), [RFC 8200 §5](https://www.rfc-editor.org/rfc/rfc8200.html#section-5), [RFC 8201](https://www.rfc-editor.org/rfc/rfc8201.html) | In modes 1 and 2, send IPv4 Fragmentation Needed (3/4) for DF, fragment eligible DF-clear IPv4 packets, or send IPv6 Packet Too Big (2/0). Transit routers never fragment IPv6. |
 | [RFC 4884 §4](https://www.rfc-editor.org/rfc/rfc4884.html#section-4), [RFC 4950 §5](https://www.rfc-editor.org/rfc/rfc4950.html#section-5) | Include the full incoming stack, original TC, S and TTL in Time Exceeded and IPv4 Fragmentation Needed when space permits. ICMPv6 Packet Too Big reserves the entire 32-bit field for MTU. |
 | [RFC 3443 §3](https://www.rfc-editor.org/rfc/rfc3443.html#section-3), [RFC 4182](https://www.rfc-editor.org/rfc/rfc4182.html) | Uniform TTL propagation to exposed IP or MPLS headers, Short Pipe PHP preserving the inner TTL, stacked Explicit NULL and local loopback pops without double decrement. Partial TTL model support. |
-| [RFC 5462](https://www.rfc-editor.org/rfc/rfc5462.html), [RFC 3270](https://www.rfc-editor.org/rfc/rfc3270.html) | Preserve TC by default on swap and push. Optional TC and DSCP maps cover classification and remarking. Queuing and scheduling remain with Linux traffic control. |
+| [RFC 5462](https://www.rfc-editor.org/rfc/rfc5462.html), [RFC 3270](https://www.rfc-editor.org/rfc/rfc3270.html) | Preserve incoming MPLS TC by default on swap and push. Optional TC and DSCP maps cover classification and remarking. Queuing and scheduling remain with Linux traffic control. |
 | [RFC 5129 §§4.2, 4.5–4.6](https://www.rfc-editor.org/rfc/rfc5129.html#section-4.2) | Optional low-bit congestion marking profile. Propagate marks on label operations, set CE on ECN-capable IP and drop marked Not-ECT traffic. Requires compatible classification and marking elsewhere in the domain. |
 | [RFC 6790 §4](https://www.rfc-editor.org/rfc/rfc6790.html#section-4), [RFC 9017 §4](https://www.rfc-editor.org/rfc/rfc9017.html#section-4) | Honor entropy during selection, remove a pair exposed by a pop, set newly written EL TTL to zero and optionally fill configured slots. Reject missing or reserved values after ELI or XL in configured stacks. No ELC negotiation or general extended label processing. |
 | [RFC 9790 §2.1.1.1](https://www.rfc-editor.org/rfc/rfc9790.html#section-2.1.1.1), [RFC 2992](https://www.rfc-editor.org/rfc/rfc2992.html) | Label-only hashing avoids payload guessing for ECMP when enabled. Weighted selection follows the hash-threshold approach described in RFC 2992. |
@@ -211,20 +219,23 @@ ICMP errors get no reply. For GSO exceptions the kernel MPLS segmenter must
 be available. One segment supplies the ICMP quote. DF-clear IPv4 segments
 are fragmented individually.
 
-The changes apply to MPLS forwarding. Initial IP encapsulation, including
-its MTU and TC behavior, stays with `mpls_iptunnel`. The Linux per-namespace
-label table remains in use. Ordinary IP traceroute needs no new daemon.
+For initial IPv4 and IPv6 encapsulation, `mpls_iptunnel` sets the TTL of
+an explicitly configured entropy label to zero. The other labels retain the
+route's TTL behavior. Initial TC remains zero and the kernel's encapsulation
+MTU behavior is unchanged. The Linux per-namespace label table remains in
+use. Ordinary IP traceroute needs no new daemon.
 [RFC 8029 LSP Ping](https://www.rfc-editor.org/rfc/rfc8029.html), FEC
 validation, BFD and pseudowire control require separate implementations.
 
 ## Build and test
 
 The [Packages workflow](.github/workflows/packages.yml) checks the shared
-sources and ABI guard, builds the Debian package, compiles the packaged
-module with DKMS against Debian 13 amd64 headers and verifies the module
-version. Branch pushes, pull requests and manual runs only upload Actions
-artifacts. The namespace
-tests below require a host running the replacement module.
+sources and build guards, builds the Debian package and compiles both
+packaged modules with DKMS against Debian 13 amd64 headers. It verifies
+their versions, dependency and six matching private symbol CRCs. It also
+compiles the fallback for private ICMP and peer helpers. Branch pushes,
+pull requests and manual runs only upload Actions artifacts.
+The namespace tests below require a host running the replacement modules.
 
 Only pushing a **new** version tag publishes the tested `.deb` and its
 `.sha256` file to GitHub Releases. The tag must match the upstream or full
@@ -243,18 +254,23 @@ dpkg-buildpackage -b -us -uc
 
 [DKMS](https://manpages.debian.org/trixie/dkms/dkms.8.en.html) builds
 offline from `src/`. No kernel source tarball or patch step is needed.
-Use the exact target kernel build headers. The build checks the kernel
-release and configuration, then compares the complete router export set,
-export types, namespaces and symbol CRCs against `Module.symvers`. Missing
-or mismatched exports stop the build. With `CONFIG_MODVERSIONS=n` there
-are no CRCs to check. Even matching
-[symbol versions](https://docs.kernel.org/kbuild/modules.html#module-versioning)
-cannot detect every change to private data or behavior. Never copy a
-prebuilt router across kernels or overwrite the distribution module by hand.
+The [pre-build check](src/prepare) uses kernel capabilities, with no minimum
+or maximum release number. It checks the module configuration, bulk
+rtnetlink registration, FIB hashing, route access and per-namespace ICMP
+accounting. Missing required features cause a DKMS skip (exit 77).
+Missing or mismatched build headers are errors. Check `dkms status` for
+each kernel after updates, including vendor kernels with backports.
 
-Verify `dkms status` for each kernel after updates. Unsupported kernels,
-configurations and missing or mismatched headers can leave a kernel without
-the replacement. After correcting the headers, retry with
+The two modules use `mplse_v1_` names for their six shared symbols so the
+loader rejects either mixed pair, even with `CONFIG_MODVERSIONS=n`.
+[The build](src/check-exports.awk) checks the symbol set, provider, export
+types and namespaces against the target's `Module.symvers`. Kbuild computes
+the pair's own [symbol versions](https://docs.kernel.org/kbuild/modules.html#module-versioning)
+where enabled. These can differ from the native router's CRCs. They cannot
+detect every change in kernel data structures or behavior. Rebuild for each
+kernel and keep the original modules on disk.
+
+After correcting the headers, retry with
 `sudo dkms install -m mpls-router-enhanced -v 0.3.0 -k "$k"`.
 For manual registration from this checkout, use
 `sudo dkms install ./src -k "$(uname -r)"` and later
@@ -273,40 +289,44 @@ The package includes the same tests under
 `/usr/share/doc/mpls-router-enhanced-dkms/examples/`. They create and
 remove three namespaces. Checks cover dual-stack traceroute, packet
 checksums, label stacks, VRF isolation, fragmentation, learned PMTU, QoS,
-entropy and weighted failover. They also read counters while resizing the
-label table and replacing routes. When the running kernel's build tree
-contains `Module.symvers`, the tests check peer limiting against its exports.
+entropy label TTL on IP encapsulation and weighted failover. The tests
+check per-type ICMP counters, per-source limits and PMTU exceptions. They
+also read label counters while resizing the table and replacing routes.
 With IP multipath enabled they compare 336 MPLS path choices against
 `ip route get` across two seeds, both IP families, TCP and UDP, and
 equal and unequal weights.
 
-The x86-64 QEMU test matrix covers Debian `6.12.107+deb13-amd64` and
-`6.12.121+deb13-amd64`, upstream 6.12.0, 6.12.122, 6.18.0, 6.18.67,
-6.18.68, 7.4-rc7, two post-rc7 snapshots and the Linux fork. It includes
-basic, extended and disabled module versioning, with separate AWGE tunnel
-tests on Debian.
-Other kernels and vendor builds need their own verification.
+The x86-64 QEMU tests cover Debian 13 (`6.12.38`, `6.12.107` and `6.12.121`)
+and selected upstream builds from 6.12.0 through 7.4-rc7, including builds
+without module versioning and with kernel debugging enabled. Other kernels,
+architectures and vendor changes need their own verification.
 
 ### Keeping the Linux and DKMS sources aligned
 
-Maintain the router in the Linux fork's `net/mpls/`. With both checkouts
-clean, run `sh scripts/sync-linux.sh ../linux` here. The Linux checkout
-must contain the previous revision recorded in
+Maintain both modules in the Linux fork's
+[`net/mpls/`](https://github.com/pppwaw/linux/tree/5063c1f25b22cf92652c7c54e52a9a7a25c23bc0/net/mpls).
+With both checkouts clean, run `sh scripts/sync-linux.sh ../linux` here.
+The Linux checkout must contain the previous revision recorded in
 [`tests/shared.sha256`](tests/shared.sha256) and the new revision at HEAD.
-The script copies `mpls_forward.c`, `mpls_policy.c` and `mpls_error.c`
-unchanged. It uses a three-way merge for `af_mpls.c` and `internal.h`,
-stopping before writing any source on conflicts. Review the diff and
-retest the target kernels before committing. Use `sh tests/build.sh ../linux`
-to check for pending Linux changes. CI verifies the pinned hashes offline.
+The script copies `mpls_forward.c`, `mpls_policy.c`, `mpls_error.c` and
+`mpls_iptunnel.c` unchanged. It uses a three-way merge for `af_mpls.c` and
+`internal.h`, stopping before writing any source on conflicts. Review the
+diff and retest before committing. Run `sh tests/build.sh ../linux` to
+check for pending Linux changes. CI verifies the pinned hashes offline.
 
-DKMS retains its deployed TC identity map and payload-aware ECMP
-default. It also adapts the exported statistics signature, nexthop tracking
-and namespace locking to the target kernel. Keep version and feature
-adaptations in `Kbuild` and `compat.[ch]` where possible. If the kernel
-keeps its ICMP budget helpers private, the fallback shares the kernel's
-per-namespace credit and timestamp. Review changes in `net/ipv4/icmp.c`
-as well as `net/mpls/`. Distribution fixes to bundled C files must be
-carried over explicitly.
+DKMS retains its deployed TC identity map and payload-aware ECMP default.
+Keep kernel adaptations in `Kbuild` and `compat.[ch]` where possible.
+The pre-6.19 RTNL locking rule still uses the kernel version. Change the
+private symbol prefix on incompatible changes to the pair's interface.
+
+Use `icmp_ratelimit_skb` when exported. Otherwise DKMS checks
+`icmp_global_allow` and `icmp_global_consume` independently and supplies
+only the missing operations on the same per-namespace credit and timestamp.
+The peer lookup and limiter must be usable together, including `inet_putpeer`
+when lookups return owned references. Otherwise the bounded MPLS cache
+supplies the peer limit. Review changes in `net/ipv4/icmp.c` and
+`net/ipv4/inetpeer.c` as well as `net/mpls/` when updating the package.
+Distribution fixes to bundled C files must be carried over explicitly.
 
 ## Related work
 
