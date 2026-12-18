@@ -347,9 +347,10 @@ print(f"Weighted multipath 1:3 passed ({counts.count(210)} and {counts.count(211
 # Check path choice against the guest's IP FIB, including its per-netns seed.
 seed = Path("/proc/sys/net/ipv4/fib_multipath_hash_seed")
 if seed.exists():
+    # Match both IPv4 nexthops' preferred source to isolate the hash decision.
     ip_cmd("addr", "add", "198.18.0.1/24", "dev", "v2")
     for family, src, dst, first, second, packet in (
-            (4, "10.0.1.2", "198.51.100.10", "198.18.0.2", "198.18.0.3", ipv4),
+            (4, "198.18.0.1", "198.51.100.10", "198.18.0.2", "198.18.0.3", ipv4),
             (6, "2001:db8:1::2", "2001:db8:3::1", "2001:db8:2::2", "2001:db8:2::3", ipv6)):
         fib_policy = Path(f"/proc/sys/net/ipv{family}/fib_multipath_hash_policy")
         # IPv6 host lookups may exclude unresolved neighbors before hashing.
