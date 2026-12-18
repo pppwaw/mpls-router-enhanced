@@ -19,7 +19,7 @@ jobs:
       - name: Install build and test dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git ca-certificates build-essential debhelper dh-dkms dkms linux-headers-amd64
+          apt-get install -y --no-install-recommends git ca-certificates build-essential debhelper dh-dkms dkms kmod linux-headers-amd64
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,7 +48,14 @@ jobs:
           kernel=$(basename "$(dirname "$1")")
           dkms build "$work/usr/src/mpls-router-enhanced-$upstream" -k "$kernel"
           build="/var/lib/dkms/mpls-router-enhanced/$upstream/$kernel"
-          test "$(modinfo -F version "$build"/*/module/mpls_router.ko*)" = "$upstream"
+          for module in mpls_router mpls_iptunnel; do
+            test "$(modinfo -F version "$build"/*/module/"$module".ko*)" = "$upstream"
+          done
+          test "$(modinfo -F depends "$build"/*/module/mpls_iptunnel.ko*)" = mpls_router
+          modprobe --show-exports "$build"/*/module/mpls_router.ko* | sort > "$work/exports"
+          modprobe --show-modversions "$build"/*/module/mpls_iptunnel.ko* | grep 'mplse_v1_' | sort > "$work/imports"
+          test "$(wc -l < "$work/exports")" = 6
+          cmp "$work/exports" "$work/imports"
           cd out
           sha256sum "$file" > "$file.sha256"
 

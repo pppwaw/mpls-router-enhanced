@@ -161,6 +161,23 @@ def ports(packet, sport, dport=443):
     return packet[:offset] + pack("!HH", sport, dport) + packet[offset + 4:]
 
 
+# Capture the initial IP push on P before forwarding. Label 555 has no route.
+with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(MPLS)) as ingress:
+    ingress.bind(("v1", MPLS))
+    for af, dest, gateway, level, option in (
+            (socket.AF_INET, "198.51.100.67", "10.0.1.2", socket.IPPROTO_IP, socket.IP_TTL),
+            (socket.AF_INET6, "2001:db8:3::67", "2001:db8:1::2", socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS)):
+        ip_cmd("-n", sys.argv[1], "route", "add", dest, "encap", "mpls", "555/7/12345",
+               "via", gateway, "dev", "v1")
+        with ns_socket(sys.argv[1], af, socket.SOCK_DGRAM) as udp:
+            udp.setsockopt(level, option, 43)
+            udp.sendto(b"mpls-eli", (dest, 39001))
+        raw = receive(ingress, MPLS)
+        assert raw[:12] == label(555, 43, False) + label(7, 43, False) + label(12345, 0)
+        assert raw.endswith(b"mpls-eli")
+print("IPv4 and IPv6 IP tunnel entropy label TTL passed")
+
+
 expired = label(100, 1, tc=3)
 assert MODE.read_text().strip() == "0"
 send(expired + ipv4())

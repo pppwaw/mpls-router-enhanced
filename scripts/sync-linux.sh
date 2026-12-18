@@ -6,11 +6,11 @@ linux=$(cd "${1:?Pass the Linux fork checkout}" && pwd)
 cd "$(dirname "$0")/.."
 old=$(awk 'NR == 1 {print $3}' tests/shared.sha256)
 new=$(git -C "$linux" rev-parse --verify HEAD)
-set -- mpls_forward.c mpls_policy.c mpls_error.c
+set -- mpls_forward.c mpls_policy.c mpls_error.c mpls_iptunnel.c
 
 if ! git diff --quiet HEAD -- src tests/shared.sha256 ||
    ! git -C "$linux" diff --quiet HEAD -- net/mpls; then
-	echo "Commit pending router changes before syncing" >&2
+	echo "Commit pending MPLS changes before syncing" >&2
 	exit 1
 fi
 (cd src && sha256sum -c ../tests/shared.sha256)

@@ -5,24 +5,61 @@ set -eu
 release=$1
 headers=$2
 config=$headers/include/config/auto.conf
+symbols=$headers/Module.symvers
 
-case "$release" in
-	6.12.*|6.18.*|7.4.0-rc7|7.4.0-rc7[+.-]*) ;;
-	*) echo "Unsupported MPLS kernel $release" >&2; exit 77 ;;
-esac
+skip() {
+	echo "Skipping MPLS on $release: $*" >&2
+	exit 77
+}
 
 if ! grep -Fxq "$release" "$headers/include/config/kernel.release" ||
-   [ ! -s "$config" ] || [ ! -s "$headers/Module.symvers" ]; then
+   [ ! -s "$config" ] || [ ! -s "$symbols" ]; then
 	echo "Need matching headers and Module.symvers for $release" >&2
 	exit 1
 fi
 
-if ! grep -qx 'CONFIG_MPLS_ROUTING=m' "$config" ||
+if ! grep -qx 'CONFIG_MPLS_IPTUNNEL=m' "$config" ||
+   ! grep -qx 'CONFIG_MPLS_ROUTING=m' "$config" ||
    ! grep -qx 'CONFIG_IPV6=y' "$config"; then
-	echo "Need CONFIG_MPLS_ROUTING=m and CONFIG_IPV6=y for $release" >&2
-	exit 77
+	skip "need CONFIG_MPLS_ROUTING=m, CONFIG_MPLS_IPTUNNEL=m and CONFIG_IPV6=y"
+fi
+
+# Debian keeps common headers in a separate tree. Ask Kbuild where it is.
+tree=$headers
+if [ ! -f "$tree/include/net/ip_fib.h" ]; then
+	# shellcheck disable=SC2016 # GNU make expands srctree.
+	tree=$(make -s --no-print-directory -C "$headers" M="$PWD" \
+		--eval='mpls-print-%: ; @echo $(abspath $(srctree))' mpls-print-srctree)
+fi
+
+require() {
+	if [ ! -r "$1" ]; then
+		echo "Missing kernel header $1 for $release" >&2
+		exit 1
+	fi
+	grep -qw "$2" "$1" || skip "missing $2"
+}
+
+require "$symbols" __rtnl_register_many
+require "$symbols" __rtnl_unregister_many
+require "$tree/include/net/ip_fib.h" fib_multipath_hash_from_keys
+require "$tree/include/net/route.h" dst_rtable
+
+# Old kernels export the same ICMP names with a host-wide budget.
+if ! grep -qw icmp_ratelimit_skb "$symbols"; then
+	if [ "$(grep -cwE 'icmp_global_allow|icmp_global_consume' "$symbols")" = 2 ]; then
+		net_arg='[[:space:]]*(const[[:space:]]+)?struct[[:space:]]+net[[:space:]]*\*'
+		for fn in icmp_global_allow icmp_global_consume; do
+			grep -Eq "${fn}[[:space:]]*\($net_arg" "$tree/include/net/ip.h" ||
+				skip "need per-netns $fn"
+		done
+	else
+		for field in icmp_global_credit icmp_global_stamp sysctl_icmp_msgs_per_sec sysctl_icmp_msgs_burst; do
+			require "$tree/include/net/netns/ipv4.h" "$field"
+		done
+	fi
 fi
 
 if ! grep -qx 'CONFIG_MODVERSIONS=y' "$config"; then
-	echo "Warning: $release has no symbol CRCs. Only export names, types and namespaces can be checked." >&2
+	echo "Warning: $release has no symbol CRCs. Module pairing relies on private symbol names." >&2
 fi

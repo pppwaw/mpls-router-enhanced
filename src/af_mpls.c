@@ -32,9 +32,7 @@
 /* Preserve the limit on native route and nexthop storage. */
 #define MAX_MPLS_ROUTE_MEM	4096
 
-#ifndef MPLS_HAVE_PLATFORM_MUTEX
 unsigned int mpls_net_id;
-#endif
 
 static int label_limit = (1 << 20) - 1;
 static int ttl_max = 255;
@@ -106,17 +104,10 @@ bool mpls_pkt_too_big(const struct sk_buff *skb, unsigned int mtu)
 }
 EXPORT_SYMBOL_GPL(mpls_pkt_too_big);
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
-#undef mpls_stats_inc_outucastpkts
-void mpls_stats_inc_outucastpkts(struct net_device *dev, const struct sk_buff *skb)
-{
-	struct net *net = dev_net_rcu(dev);
-#else
 void mpls_stats_inc_outucastpkts(struct net *net,
 				 struct net_device *dev,
 				 const struct sk_buff *skb)
 {
-#endif
 	struct mpls_dev *mdev;
 
 	if (skb->protocol == htons(ETH_P_MPLS_UC)) {
@@ -203,7 +194,7 @@ static void mpls_rt_free_rcu(struct rcu_head *head)
 	rt = container_of(head, struct mpls_route, rt_rcu);
 
 	change_nexthops(rt) {
-		netdev_put(nh->nh_dev, mpls_nh_tracker(nh));
+		netdev_put(nh->nh_dev, &nh->nh_dev_tracker);
 	} endfor_nexthops(rt);
 
 	kfree(mpls_route_ext(rt)->stats);
@@ -276,7 +267,7 @@ static struct net_device *inet_fib_lookup_dev(struct net *net,
 		return ERR_CAST(rt);
 
 	dev = rt->dst.dev;
-	netdev_hold(dev, mpls_nh_tracker(nh), GFP_KERNEL);
+	netdev_hold(dev, &nh->nh_dev_tracker, GFP_KERNEL);
 	ip_rt_put(rt);
 
 	return dev;
@@ -306,7 +297,7 @@ static struct net_device *inet6_fib_lookup_dev(struct net *net,
 		return ERR_CAST(dst);
 
 	dev = dst->dev;
-	netdev_hold(dev, mpls_nh_tracker(nh), GFP_KERNEL);
+	netdev_hold(dev, &nh->nh_dev_tracker, GFP_KERNEL);
 	dst_release(dst);
 
 	return dev;
@@ -339,7 +330,7 @@ static struct net_device *find_outdev(struct net *net,
 		}
 	} else {
 		dev = netdev_get_by_index(net, oif,
-					  mpls_nh_tracker(nh), GFP_KERNEL);
+					  &nh->nh_dev_tracker, GFP_KERNEL);
 	}
 
 	if (!dev)
@@ -387,7 +378,7 @@ static int mpls_nh_assign_dev(struct net *net, struct mpls_route *rt,
 	return 0;
 
 errout_put:
-	netdev_put(nh->nh_dev, mpls_nh_tracker(nh));
+	netdev_put(nh->nh_dev, &nh->nh_dev_tracker);
 	nh->nh_dev = NULL;
 errout:
 	return err;
@@ -1269,7 +1260,7 @@ static int mpls_ifdown(struct net_device *dev, int event)
 
 			if (nh->nh_dev != dev) {
 				if (nh_del)
-					netdev_hold(nh->nh_dev, mpls_nh_tracker(nh),
+					netdev_hold(nh->nh_dev, &nh->nh_dev_tracker,
 						    GFP_KERNEL);
 				goto next;
 			}
@@ -2323,7 +2314,7 @@ static struct mpls_route *mpls_local_route(struct net *net, u8 type)
 		return rt;
 
 	rt->rt_nh->nh_dev = lo;
-	netdev_hold(lo, mpls_nh_tracker(rt->rt_nh), GFP_KERNEL);
+	netdev_hold(lo, &rt->rt_nh->nh_dev_tracker, GFP_KERNEL);
 	rt->rt_protocol = RTPROT_KERNEL;
 	rt->rt_payload_type = type;
 	rt->rt_ttl_propagate = MPLS_TTL_PROP_DEFAULT;
@@ -2640,10 +2631,8 @@ static __net_exit void mpls_net_exit(struct net *net)
 }
 
 static struct pernet_operations mpls_net_ops = {
-#ifndef MPLS_HAVE_PLATFORM_MUTEX
 	.id = &mpls_net_id,
 	.size = sizeof(struct mpls_platform),
-#endif
 	.init = mpls_net_init,
 	.pre_exit = mpls_net_pre_exit,
 	.exit = mpls_net_exit,
@@ -2727,5 +2716,4 @@ module_exit(mpls_exit);
 
 MODULE_DESCRIPTION("MultiProtocol Label Switching");
 MODULE_LICENSE("GPL v2");
-MODULE_VERSION("0.3.0");
 MODULE_ALIAS_NETPROTO(PF_MPLS);

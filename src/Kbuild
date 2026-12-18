@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
-obj-m := mpls_router.o
+obj-m := mpls_router.o mpls_iptunnel.o
 mpls_router-y := af_mpls.o mpls_forward.o mpls_policy.o mpls_error.o
-
-# Stable series can acquire these changes independently of their base version.
-ifneq ($(shell grep -w platform_mutex $(srctree)/include/net/netns/mpls.h),)
-ccflags-y += -DMPLS_HAVE_PLATFORM_MUTEX
-endif
+CFLAGS_af_mpls.o += -DMPLS_DKMS_MODULE
+CFLAGS_mpls_iptunnel.o += -DMPLS_DKMS_MODULE
 
 ifeq ($(shell grep -w dev_net_rcu $(srctree)/include/linux/netdevice.h),)
 ccflags-y += -DMPLS_NO_DEV_NET_RCU
@@ -37,4 +34,28 @@ ifneq ($(shell grep -w 'int create' $(srctree)/include/net/inetpeer.h),)
 CFLAGS_compat.o += -DMPLS_INETPEER_CREATE
 endif
 endif
+endif
+
+ifneq ($(shell grep -w 'in6_dev_rcu' $(srctree)/include/net/addrconf.h),)
+ccflags-y += -DMPLS_HAVE_IN6_DEV_RCU
+endif
+
+ifneq ($(shell grep -w 'unsigned int max_segs' $(srctree)/include/net/gso.h),)
+ccflags-y += -DMPLS_HAVE_GSO_MAX_SEGS
+endif
+
+ifneq ($(shell grep -w 'SKB_DROP_REASON_IP_TTL_EXCEEDED' $(srctree)/include/net/dropreason-core.h),)
+ccflags-y += -DMPLS_HAVE_TTL_REASON
+endif
+
+ifneq ($(shell grep -w 'netif_get_flags' $(srctree)/include/linux/netdevice.h),)
+ccflags-y += -DMPLS_HAVE_NETIF_GET_FLAGS
+endif
+
+ifneq ($(shell grep -w 'int rtnl_af_register' $(srctree)/include/net/rtnetlink.h),)
+ccflags-y += -DMPLS_HAVE_RTNL_AF_REGISTER_INT
+endif
+
+ifneq ($(shell grep -w 'nlmsg_payload' $(srctree)/include/net/netlink.h),)
+ccflags-y += -DMPLS_HAVE_NLMSG_PAYLOAD
 endif

@@ -11,9 +11,18 @@ Files: src/af_mpls.c src/internal.h src/mpls_forward.c src/mpls_policy.c
 Copyright: Linux kernel contributors
            2026 mpls-router-enhanced contributors
 License: GPL-2
-Comment: Based on Linux net/mpls at db76e4b3b62c and the MPLS forwarding
+Comment: Based on Linux v7.4-rc7 net/mpls and the MPLS forwarding
  changes from pppwaw/linux. The ICMP budget helpers in src/compat.c
  come from Linux v7.4-rc7 net/ipv4/icmp.c (GPL-2.0-or-later).
+
+Files: src/mpls_iptunnel.c
+Copyright: Linux kernel contributors
+           2026 mpls-router-enhanced contributors
+License: GPL-2+
+ This file is licensed under the GNU General Public License version 2
+ or, at your option, any later version. On Debian systems see
+ /usr/share/common-licenses/GPL-2.
+Comment: Based on Linux v7.4-rc7 net/mpls/mpls_iptunnel.c by Roopa Prabhu.
 
 License: GPL-2
  On Debian systems the complete text of the GNU General Public License

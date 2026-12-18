@@ -105,9 +105,7 @@ enum mpls_payload_type {
 
 struct mpls_nh { /* next hop label forwarding entry */
 	struct net_device	*nh_dev;
-#ifdef MPLS_HAVE_PLATFORM_MUTEX
 	netdevice_tracker	nh_dev_tracker;
-#endif
 
 	/* nh_flags is accessed under RCU in the packet path; it is
 	 * modified handling netdev events with rtnl lock held
@@ -314,14 +312,8 @@ int nla_get_labels(const struct nlattr *nla, u8 max_labels, u8 *labels,
 bool mpls_output_possible(const struct net_device *dev);
 unsigned int mpls_dev_mtu(const struct net_device *dev);
 bool mpls_pkt_too_big(const struct sk_buff *skb, unsigned int mtu);
-#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
-void mpls_stats_inc_outucastpkts(struct net_device *dev,
-				 const struct sk_buff *skb);
-#define mpls_stats_inc_outucastpkts(net, dev, skb) mpls_stats_inc_outucastpkts(dev, skb)
-#else
 void mpls_stats_inc_outucastpkts(struct net *net,
 				 struct net_device *dev,
 				 const struct sk_buff *skb);
-#endif
 
 #endif /* MPLS_INTERNAL_H */

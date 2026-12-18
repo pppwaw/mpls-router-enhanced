@@ -5,12 +5,11 @@
 #include <linux/version.h>
 #include <net/netns/generic.h>
 
-/* The stable backport added both platform locking and nexthop tracking. */
-#ifdef MPLS_HAVE_PLATFORM_MUTEX
-#define mpls_platform(net) (&(net)->mpls)
-#define mpls_nh_tracker(nh) (&(nh)->nh_dev_tracker)
-#else
-/* Keep the writer lock and the table/size snapshot per netns on older ABIs. */
+#ifdef MPLS_DKMS_MODULE
+MODULE_VERSION("0.3.0");
+#endif
+
+/* Stable backports add the platform lock and sequence counter separately. */
 struct mpls_platform {
 	struct mutex platform_mutex;
 	seqcount_mutex_t platform_label_seq;
@@ -22,9 +21,6 @@ static inline struct mpls_platform *mpls_platform(const struct net *net)
 {
 	return net_generic(net, mpls_net_id);
 }
-
-#define mpls_nh_tracker(nh) NULL
-#endif
 
 #ifdef MPLS_NO_DEV_NET_RCU
 #define dev_net_rcu dev_net
@@ -50,28 +46,48 @@ bool mpls_icmp_ratelimit_skb(const struct sk_buff *skb, bool per_peer);
 #define icmp_ratelimit_skb mpls_icmp_ratelimit_skb
 #endif
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
+/* Older route handlers rely on rtnetlink taking the RTNL lock. */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 19, 0)
 #define MPLS_DOIT_FLAGS 0
+#else
+#define MPLS_DOIT_FLAGS RTNL_FLAG_DOIT_UNLOCKED
+#endif
+#ifndef MPLS_HAVE_IN6_DEV_RCU
 #define in6_dev_rcu __in6_dev_get
+#endif
+#ifndef MPLS_HAVE_GSO_MAX_SEGS
 #define __skb_gso_segment(skb, features, tx, flags) __skb_gso_segment(skb, features, tx)
+#endif
+#ifndef MPLS_HAVE_TTL_REASON
 #define SKB_DROP_REASON_IP_TTL_EXCEEDED SKB_DROP_REASON_IP_INHDR
+#endif
 #ifndef kzalloc_obj
 #define mpls_gfp(obj, flags, ...) flags
 #define kzalloc_obj(obj, ...) kzalloc(sizeof(obj), mpls_gfp(obj, ##__VA_ARGS__, GFP_KERNEL))
 #endif
-#else
-#define MPLS_DOIT_FLAGS RTNL_FLAG_DOIT_UNLOCKED
-#endif
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+#ifndef TYPEOF_UNQUAL
 #define TYPEOF_UNQUAL(exp) __typeof__(exp)
+#endif
+#ifndef MPLS_HAVE_NETIF_GET_FLAGS
 #define netif_get_flags dev_get_flags
+#endif
+#ifndef MPLS_HAVE_RTNL_AF_REGISTER_INT
 #define rtnl_af_register(ops) (rtnl_af_register(ops), 0)
-
+#endif
+#ifndef MPLS_HAVE_NLMSG_PAYLOAD
 static inline void *nlmsg_payload(const struct nlmsghdr *nlh, size_t len)
 {
 	return nlh->nlmsg_len < nlmsg_msg_size(len) ? NULL : nlmsg_data(nlh);
 }
 #endif
+
+/* Bump the prefix on incompatible changes, including on !MODVERSIONS. */
+#define mpls_output_possible mplse_v1_mpls_output_possible
+#define mpls_dev_mtu mplse_v1_mpls_dev_mtu
+#define mpls_pkt_too_big mplse_v1_mpls_pkt_too_big
+#define mpls_stats_inc_outucastpkts mplse_v1_mpls_stats_inc_outucastpkts
+#define nla_put_labels mplse_v1_nla_put_labels
+#define nla_get_labels mplse_v1_nla_get_labels
 
 #endif /* MPLS_COMPAT_H */
